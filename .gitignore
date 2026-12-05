@@ -21,3 +21,7 @@ desktop.ini
 # Provider-core standalone build output
 /widgets/vendor/codezeno-usage-core/target/
 /widgets/vendor/codezeno-usage-core/Cargo.lock
+
+# Secrets: local-only, never committed (/.secrets convention)
+/.secrets/*
+!/.secrets/.gitkeep
