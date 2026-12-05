@@ -3,6 +3,19 @@
 Notable changes to BetterTaskbar. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 1.2.1 - 2026-12-06
+
+### Fixed
+
+- `cookie` 0.18.3: fixes CVE-2026-140014 (GHSA-8wcq-xq25-7fhm), a medium-severity
+  flaw in cookie parsing.
+
+### Changed
+
+- `url` 2.5.9.
+- `windows` 0.101.0 (from 0.62.2). It now gates `CreateMutexW` behind the
+  `Win32_Security` feature, which is enabled explicitly.
+
 ## 1.2.0 - 2026-11-16
 
 ### Added
