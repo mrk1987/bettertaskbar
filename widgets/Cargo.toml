@@ -19,7 +19,7 @@ url = "2.5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "unstable-locales"] }
 ureq = { version = "3.5", default-features = false, features = ["native-tls-no-default", "json"] }
 native-tls = "0.2"
-usvg = "0.50"
+usvg = "0.51"
 resvg = "0.50"
 tiny-skia = "0.12"
 roxmltree = "0.21"
