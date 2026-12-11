@@ -20,7 +20,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 ureq = { version = "3.5", default-features = false, features = ["native-tls-no-default", "json"] }
 native-tls = "0.2"
 usvg = "0.50"
-resvg = "0.50"
+resvg = "0.51"
 tiny-skia = "0.12"
 roxmltree = "0.21"
 base64 = "0.23"
