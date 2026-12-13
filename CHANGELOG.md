@@ -3,6 +3,15 @@
 Notable changes to BetterTaskbar. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 1.2.2 - 2026-12-13
+
+### Changed
+
+- Dependency updates: `eframe` 0.38.0, `usvg`/`resvg` 0.51.0, `serde_json`
+  1.0.157, `ureq` 3.6.0. Adapted the CPU rasterizer to egui 0.38's
+  `ColorImage` accessors and the icon loader to usvg 0.51's new
+  `from_data` resolver argument; no user-visible change.
+
 ## 1.2.1 - 2026-12-06
 
 ### Fixed
