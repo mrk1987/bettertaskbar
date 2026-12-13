@@ -71,7 +71,12 @@ impl IconCache {
 }
 
 fn raster(bytes: &[u8], px: u32) -> Option<egui::ColorImage> {
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
+    let tree = usvg::Tree::from_data(
+        bytes,
+        &usvg::Options::default(),
+        &usvg::Resolvers::default(),
+    )
+    .ok()?;
     let mut pixmap = tiny_skia::Pixmap::new(px, px)?;
     // Fit the SVG viewBox into the square texture and centre it; an identity
     // transform would draw it 1:1 and crop anything larger than `px`.
