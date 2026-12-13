@@ -31,8 +31,8 @@ impl Textures {
                         self.0.insert(
                             *id,
                             Texture {
-                                size: image.size,
-                                pixels: image.pixels.clone(),
+                                size: image.resolution(),
+                                pixels: image.pixels().to_vec(),
                                 nearest,
                             },
                         );
@@ -41,13 +41,13 @@ impl Textures {
                         let Some(texture) = self.0.get_mut(id) else {
                             continue;
                         };
-                        let [w, h] = image.size;
+                        let [w, h] = image.resolution();
                         for y in 0..h {
                             for x in 0..w {
                                 let (tx, ty) = (left + x, top + y);
                                 if tx < texture.size[0] && ty < texture.size[1] {
                                     texture.pixels[ty * texture.size[0] + tx] =
-                                        image.pixels[y * w + x];
+                                        image.pixels()[y * w + x];
                                 }
                             }
                         }
