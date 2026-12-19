@@ -3,6 +3,17 @@
 Notable changes to BetterTaskbar. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- Microsoft 365 for the Mail and Calendar widgets, through Microsoft Graph.
+  Set **Source** to Microsoft 365 on the Mail or Calendar page, enter your
+  Entra ID app registration's application id, and sign in with the browser
+  (or with a code, where the organisation allows it). The sign-in is
+  DPAPI-encrypted for your Windows user, not stored in `widgets.json`. Setup:
+  [docs/microsoft-365.md](docs/microsoft-365.md).
+
 ## 1.2.2 - 2026-12-13
 
 ### Changed

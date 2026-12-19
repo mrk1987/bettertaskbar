@@ -32,6 +32,13 @@ What it does connect to, and what it stores:
   100.64.0.0/10, link-local), where local bridges use self-signed certificates.
 - **Credentials:** stored as plain text in `%APPDATA%\BetterTaskbar\widgets.json`,
   readable by anything running as your user. Mail is opened read-only.
+- **Microsoft 365:** `login.microsoftonline.com` and `graph.microsoft.com`, with
+  certificate checks. Sign-in is OAuth 2.0 authorization code with PKCE; the
+  browser returns to a one-off port on `localhost` that accepts only an answer
+  carrying the request's random `state`. The refresh token is DPAPI-encrypted
+  for your Windows user in `%APPDATA%\BetterTaskbar\m365-token.bin`; access
+  tokens live in memory only. Permissions are read-only (`Mail.Read`,
+  `Calendars.Read`).
 - **Logs:** `%APPDATA%\BetterTaskbar\widgets.log` holds error messages. It must
   never contain credentials; report it if it does.
 

@@ -15,6 +15,7 @@ mod ical;
 mod icons;
 mod imap;
 mod log;
+mod m365;
 mod magnet;
 mod occupancy;
 mod place_search;
@@ -145,8 +146,20 @@ fn cpu_shot(widget: Option<&str>, path: &str) -> i32 {
         println!("FAILED: name a widget with --widget=<key>");
         return 1;
     };
-    let wait = std::time::Duration::from_secs_f32(arg("--cpu-shot-wait=").unwrap_or(8.0));
-    match single::shot(kind, path, wait, arg("--cpu-shot-scale=").unwrap_or(1.0)) {
+    // from_secs_f32 panics on negative or non-finite values; a bad
+    // debug flag should fail with a message, not a crash.
+    let wait_secs = arg("--cpu-shot-wait=").unwrap_or(8.0);
+    let scale = arg("--cpu-shot-scale=").unwrap_or(1.0);
+    if !wait_secs.is_finite() || !(0.0..=3600.0).contains(&wait_secs) {
+        println!("FAILED: --cpu-shot-wait must be between 0 and 3600 seconds");
+        return 1;
+    }
+    if !scale.is_finite() || !(0.25..=4.0).contains(&scale) {
+        println!("FAILED: --cpu-shot-scale must be between 0.25 and 4");
+        return 1;
+    }
+    let wait = std::time::Duration::from_secs_f32(wait_secs);
+    match single::shot(kind, path, wait, scale) {
         Ok(()) => 0,
         Err(e) => {
             println!("FAILED: {e}");
@@ -297,7 +310,7 @@ fn check(what: &str) -> i32 {
         _ => None,
     });
     let outcome = match what {
-        "calendar" => caldav::fetch(&cfg.calendar).map(|f| {
+        "calendar" => caldav::fetch_from(&cfg.calendar, &cfg.m365).map(|f| {
             format!(
                 "{} calendars, {} events in the next 14 days, {} unreadable recurrence rules
 {}
@@ -309,7 +322,7 @@ fn check(what: &str) -> i32 {
                 f.lines.next.unwrap_or_else(|| "Next: nothing".into())
             )
         }),
-        "mail" => imap::fetch(&cfg.mail).map(|u| {
+        "mail" => widgets::mail::fetch_unread(&cfg.mail, &cfg.m365).map(|u| {
             format!(
                 "{} unread
 {}",

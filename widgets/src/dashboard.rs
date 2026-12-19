@@ -207,6 +207,26 @@ pub fn open_action(kind: Kind, action: Option<crate::click_action::Action>) {
     }
 }
 
+/// A Microsoft 365 sign-in running in the background.
+struct SignIn {
+    /// Started from the Mail page (else Calendar): that page's source is
+    /// switched to Microsoft 365 when it succeeds.
+    mail: bool,
+    /// The settings signed in with.
+    with: config::M365Cfg,
+    rx: Receiver<SignInEvent>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The device code to show, once Microsoft has sent it.
+    prompt: Option<crate::m365::Prompt>,
+    /// The browser sign-in page, to open again if the first tab was closed.
+    browser_url: Option<String>,
+}
+
+enum SignInEvent {
+    Code(crate::m365::Prompt),
+    Done(Result<String, String>),
+}
+
 struct Dashboard {
     cfg: SharedConfig,
     base: Config,
@@ -222,6 +242,7 @@ struct Dashboard {
     notice: Option<(bool, String)>,
     test: Option<Receiver<Result<String, String>>>,
     test_configuration: Option<(bool, Config)>,
+    sign_in: Option<SignIn>,
     studio: Studio,
     #[cfg(debug_assertions)]
     preview_frame: usize,
@@ -249,6 +270,7 @@ impl Dashboard {
             notice: None,
             test: None,
             test_configuration: None,
+            sign_in: None,
             studio,
             #[cfg(debug_assertions)]
             preview_frame: 0,
@@ -295,6 +317,7 @@ impl Dashboard {
         self.base.weather != self.draft.weather
             || self.base.calendar != self.draft.calendar
             || self.base.mail != self.draft.mail
+            || self.base.m365 != self.draft.m365
             || self.base.departures != self.draft.departures
             || self.base.departure_slots != self.draft.departure_slots
             || self.base.news != self.draft.news
@@ -310,14 +333,38 @@ impl Dashboard {
             return false;
         }
         let base = self.base.clone();
+        // A sign-in belongs to one app and tenant. If either changed, the
+        // stored refresh token is for the old one: drop it, not just the
+        // displayed account name, so it cannot come back on a re-entry.
+        let identity_changed = (
+            draft.m365.client_id.trim().to_ascii_lowercase(),
+            draft.m365.tenant.trim().to_ascii_lowercase(),
+        ) != (
+            base.m365.client_id.trim().to_ascii_lowercase(),
+            base.m365.tenant.trim().to_ascii_lowercase(),
+        );
         match config::try_update_checked(&self.cfg, |latest| {
             merge_settings(latest, &base, &draft);
             validate(latest)
         }) {
             Ok(()) => {
+                if identity_changed && !base.m365.account.trim().is_empty() {
+                    match crate::m365::sign_out() {
+                        Ok(()) => {
+                            let _ = config::try_update(&self.cfg, |c| c.m365.account.clear());
+                            self.base.m365.account.clear();
+                            self.draft.m365.account.clear();
+                        }
+                        Err(error) => {
+                            self.notice = Some((false, error));
+                            return true;
+                        }
+                    }
+                }
                 self.base.weather = draft.weather.clone();
                 self.base.calendar = draft.calendar.clone();
                 self.base.mail = draft.mail.clone();
+                self.base.m365 = draft.m365.clone();
                 self.base.departures = draft.departures.clone();
                 self.base.departure_slots = draft.departure_slots.clone();
                 self.base.news = draft.news.clone();
@@ -358,6 +405,7 @@ impl Dashboard {
         sync!(weather);
         sync!(calendar);
         sync!(mail);
+        sync!(m365);
         sync!(departures);
         sync!(departure_slots);
         if !Kind::Departures(self.dep_slot).exists(&self.draft) {
@@ -811,8 +859,67 @@ impl Dashboard {
             self.action_settings(ui, if mail { Kind::Mail } else { Kind::Calendar })
         });
         ui.add_space(12.0);
+        let m365 = style::group(ui, |ui| {
+            let (provider, choices): (&mut String, [(&str, &str); 2]) = if mail {
+                (
+                    &mut self.draft.mail.provider,
+                    [
+                        ("imap", tr("IMAP (Proton Mail Bridge)")),
+                        (crate::m365::PROVIDER, "Microsoft 365"),
+                    ],
+                )
+            } else {
+                (
+                    &mut self.draft.calendar.provider,
+                    [
+                        ("caldav", tr("CalDAV (iOxide)")),
+                        (crate::m365::PROVIDER, "Microsoft 365"),
+                    ],
+                )
+            };
+            ui.horizontal(|ui| {
+                ui.label(tr("Source"));
+                let current = choices
+                    .iter()
+                    .find(|(key, _)| provider.trim().eq_ignore_ascii_case(key))
+                    .map_or(provider.as_str(), |(_, label)| label)
+                    .to_owned();
+                egui::ComboBox::from_id_salt(if mail {
+                    "mail-provider"
+                } else {
+                    "calendar-provider"
+                })
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for (key, label) in choices {
+                        ui.selectable_value(provider, key.into(), label);
+                    }
+                });
+            });
+            crate::m365::is_m365(provider)
+        });
+        ui.add_space(12.0);
+        if m365 {
+            self.m365_settings(ui, mail);
+        }
         style::group(ui, |ui| {
-            if mail {
+            if m365 {
+                let c = if mail {
+                    &mut self.draft.mail.refresh_secs
+                } else {
+                    &mut self.draft.calendar.refresh_secs
+                };
+                ui.horizontal(|ui| {
+                    ui.label(tr("Refresh interval (seconds)"));
+                    ui.add(egui::DragValue::new(c).range(30..=86400));
+                    if mail {
+                        ui.label(tr("Rotate subject (seconds)"));
+                        ui.add(
+                            egui::DragValue::new(&mut self.draft.mail.rotate_secs).range(1..=3600),
+                        );
+                    }
+                });
+            } else if mail {
                 let c = &mut self.draft.mail;
                 style::field(ui, tr("Server"), &mut c.host, false);
                 ui.horizontal(|ui| {
@@ -851,12 +958,15 @@ impl Dashboard {
                     ui.add(egui::DragValue::new(&mut c.refresh_secs).range(30..=86400));
                 });
             }
-            ui.add_space(8.0);
-            ui.colored_label(
-                style::MUTED,
-                tr("Credentials stay in your local widgets.json file and are stored as plain text."),
-            );
+            if !m365 {
+                ui.add_space(8.0);
+                ui.colored_label(
+                    style::MUTED,
+                    tr("Credentials stay in your local widgets.json file and are stored as plain text."),
+                );
+            }
         });
+        ui.add_space(12.0);
         if ui
             .add_enabled(
                 self.test.is_none(),
@@ -876,14 +986,14 @@ impl Dashboard {
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
                 let result = if mail {
-                    crate::imap::fetch(&draft.mail).map(|u| {
+                    crate::widgets::mail::fetch_unread(&draft.mail, &draft.m365).map(|u| {
                         trf(
                             "Connected. {count} unread messages.",
                             &[("count", &u.count)],
                         )
                     })
                 } else {
-                    crate::caldav::fetch(&draft.calendar).map(|f| {
+                    crate::caldav::fetch_from(&draft.calendar, &draft.m365).map(|f| {
                         trf(
                             "Connected. {calendars} calendars, {events} upcoming events.",
                             &[("calendars", &f.calendars), ("events", &f.events)],
@@ -909,6 +1019,237 @@ impl Dashboard {
         if self.test.is_some() {
             ui.spinner();
         }
+    }
+
+    /// Microsoft 365 app id, tenant and sign-in, shared by Mail and Calendar.
+    fn m365_settings(&mut self, ui: &mut egui::Ui, mail: bool) {
+        style::group(ui, |ui| {
+            let busy = self.sign_in.is_some();
+            ui.add_enabled_ui(!busy, |ui| {
+                let c = &mut self.draft.m365;
+                style::field(ui, tr("Application (client) ID"), &mut c.client_id, false);
+                style::field(ui, tr("Tenant"), &mut c.tenant, false);
+            });
+            ui.colored_label(
+                style::MUTED,
+                tr("From your app registration in Microsoft Entra ID. “organizations” works for most work accounts. See docs/microsoft-365.md."),
+            );
+            // A sign-in belongs to one app and tenant; editing either signs
+            // the draft out until it is changed back.
+            let same_app = (
+                self.draft.m365.client_id.trim(),
+                self.draft.m365.tenant.trim(),
+            ) == (
+                self.base.m365.client_id.trim(),
+                self.base.m365.tenant.trim(),
+            );
+            self.draft.m365.account = if same_app {
+                self.base.m365.account.clone()
+            } else {
+                String::new()
+            };
+            ui.add_space(8.0);
+            if let Some(sign_in) = &self.sign_in {
+                match (&sign_in.prompt, &sign_in.browser_url) {
+                    (Some(prompt), _) => {
+                        ui.label(trf(
+                            "Open {uri} and enter the code {code}.",
+                            &[
+                                ("uri", &prompt.verification_uri),
+                                ("code", &prompt.user_code),
+                            ],
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui.button(tr("Copy code")).clicked() {
+                                ui.ctx().copy_text(prompt.user_code.clone());
+                            }
+                            if ui.button(tr("Open sign-in page")).clicked() {
+                                let _ = crate::shell::try_open_url(&prompt.verification_uri);
+                            }
+                        });
+                    }
+                    (None, Some(url)) => {
+                        ui.label(tr("Finish signing in in your browser."));
+                        if ui.button(tr("Open sign-in page")).clicked() {
+                            let _ = crate::shell::try_open_url(url);
+                        }
+                    }
+                    (None, None) => {
+                        ui.label(tr("Contacting Microsoft…"));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    if ui.button(tr("Cancel")).clicked() {
+                        sign_in.cancel.store(true, Ordering::SeqCst);
+                    }
+                });
+            } else if self.draft.m365.signed_in() {
+                ui.horizontal(|ui| {
+                    ui.label(trf(
+                        "Signed in as {account}.",
+                        &[("account", &self.draft.m365.account)],
+                    ));
+                    if ui.button(tr("Sign out")).clicked() {
+                        self.m365_sign_out();
+                    }
+                });
+            } else {
+                ui.label(tr("Not signed in."));
+                ui.horizontal(|ui| {
+                    if ui.button(tr("Sign in with browser")).clicked() {
+                        self.m365_sign_in(ui.ctx(), mail, false);
+                    }
+                    if ui
+                        .button(tr("Sign in with a code"))
+                        .on_hover_text(tr("For when the browser sign-in cannot reach this PC. Some organisations block this method."))
+                        .clicked()
+                    {
+                        self.m365_sign_in(ui.ctx(), mail, true);
+                    }
+                });
+            }
+            ui.add_space(8.0);
+            ui.colored_label(
+                style::MUTED,
+                tr("The sign-in is encrypted for your Windows user and kept beside widgets.json. Only the ID, tenant and account name are stored in widgets.json."),
+            );
+        });
+        ui.add_space(12.0);
+    }
+
+    fn m365_sign_in(&mut self, ctx: &egui::Context, mail: bool, with_code: bool) {
+        let with = self.draft.m365.clone();
+        if !crate::m365::valid_client_id(&with.client_id) {
+            self.notice = Some((false, tr("Enter the application (client) ID from Microsoft Entra ID; it looks like 0b1e6f2a-4c3d-….").into()));
+            return;
+        }
+        if !crate::m365::valid_tenant(&with.tenant) {
+            self.notice = Some((
+                false,
+                tr("Enter “organizations”, or your tenant’s domain or ID.").into(),
+            ));
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut browser_url = None;
+        if with_code {
+            let (with, cancel, ctx) = (with.clone(), cancel.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let result = crate::m365::start_sign_in(&with).and_then(|(prompt, pending)| {
+                    let _ = tx.send(SignInEvent::Code(prompt));
+                    ctx.request_repaint();
+                    crate::m365::finish_sign_in(pending, &cancel)
+                });
+                let _ = tx.send(SignInEvent::Done(result));
+                ctx.request_repaint();
+            });
+        } else {
+            let browser = match crate::m365::start_browser_sign_in(&with) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.notice = Some((false, e));
+                    return;
+                }
+            };
+            browser_url = Some(browser.url.clone());
+            if let Err(e) = crate::shell::try_open_url(&browser.url) {
+                self.notice = Some((false, e));
+            }
+            let (cancel, ctx) = (cancel.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let result = crate::m365::finish_browser_sign_in(browser, &cancel);
+                let _ = tx.send(SignInEvent::Done(result));
+                ctx.request_repaint();
+            });
+        }
+        self.sign_in = Some(SignIn {
+            mail,
+            with,
+            rx,
+            cancel,
+            prompt: None,
+            browser_url,
+        });
+    }
+
+    /// Take what the background sign-in has sent. On success the sign-in and
+    /// the page's choice of Microsoft 365 are saved at once, so the widget
+    /// picks them up without a separate Save.
+    fn poll_sign_in(&mut self) {
+        let Some(sign_in) = &mut self.sign_in else {
+            return;
+        };
+        let event = match sign_in.rx.try_recv() {
+            Ok(event) => event,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                SignInEvent::Done(Err("sign-in stopped".into()))
+            }
+        };
+        let result = match event {
+            SignInEvent::Code(prompt) => {
+                sign_in.prompt = Some(prompt);
+                return;
+            }
+            SignInEvent::Done(result) => result,
+        };
+        let SignIn { mail, mut with, .. } = self.sign_in.take().unwrap();
+        let account = match result {
+            Ok(account) => account,
+            Err(e) => {
+                self.notice = Some((
+                    false,
+                    trf("Microsoft 365 sign-in failed: {error}", &[("error", &e)]),
+                ));
+                return;
+            }
+        };
+        with.account = account;
+        let saved = config::try_update(&self.cfg, |c| {
+            c.m365 = with.clone();
+            if mail {
+                c.mail.provider = crate::m365::PROVIDER.into();
+            } else {
+                c.calendar.provider = crate::m365::PROVIDER.into();
+            }
+        });
+        // Only mirror the save into base/draft when it landed. Otherwise
+        // the UI would claim a sign-in that widgets.json does not hold,
+        // and base == draft would make a later Save skip it for good.
+        if saved.is_ok() {
+            for c in [&mut self.base, &mut self.draft] {
+                c.m365 = with.clone();
+                if mail {
+                    c.mail.provider = crate::m365::PROVIDER.into();
+                } else {
+                    c.calendar.provider = crate::m365::PROVIDER.into();
+                }
+            }
+        }
+        self.notice = Some(match saved {
+            Ok(()) => (
+                true,
+                trf("Signed in as {account}.", &[("account", &with.account)]),
+            ),
+            Err(e) => (false, e),
+        });
+    }
+
+    fn m365_sign_out(&mut self) {
+        let removed = crate::m365::sign_out();
+        let saved = config::try_update(&self.cfg, |c| c.m365.account.clear());
+        // Keep the local account until both halves landed: clearing it
+        // early would hide a token that is still on disk.
+        if removed.is_ok() && saved.is_ok() {
+            self.base.m365.account.clear();
+            self.draft.m365.account.clear();
+        }
+        self.notice = Some(match removed.and(saved) {
+            Ok(()) => (true, tr("Signed out of Microsoft 365.").into()),
+            Err(e) => (false, e),
+        });
     }
 }
 
@@ -1237,6 +1578,7 @@ impl eframe::App for Dashboard {
         }
         self.refresh();
         crate::i18n::apply(self.cfg.lock().unwrap().language);
+        self.poll_sign_in();
         if let Some(rx) = &self.test {
             match rx.try_recv() {
                 Ok(result) => {
@@ -1448,6 +1790,21 @@ fn validate(c: &Config) -> Result<(), String> {
     {
         return Err(tr("Choose STARTTLS, TLS or plain for the mail connection.").into());
     }
+    if !["imap", crate::m365::PROVIDER]
+        .contains(&c.mail.provider.trim().to_ascii_lowercase().as_str())
+        || !["caldav", crate::m365::PROVIDER]
+            .contains(&c.calendar.provider.trim().to_ascii_lowercase().as_str())
+    {
+        return Err(tr("Choose a source for Mail and Calendar.").into());
+    }
+    if crate::m365::is_m365(&c.mail.provider) || crate::m365::is_m365(&c.calendar.provider) {
+        if !crate::m365::valid_client_id(&c.m365.client_id) {
+            return Err(tr("Enter the application (client) ID from Microsoft Entra ID; it looks like 0b1e6f2a-4c3d-….").into());
+        }
+        if !crate::m365::valid_tenant(&c.m365.tenant) {
+            return Err(tr("Enter “organizations”, or your tenant’s domain or ID.").into());
+        }
+    }
     if !(1800..=86400).contains(&c.weather.refresh_secs)
         || !(30..=86400).contains(&c.calendar.refresh_secs)
         || !(30..=86400).contains(&c.mail.refresh_secs)
@@ -1494,11 +1851,12 @@ fn validate(c: &Config) -> Result<(), String> {
     Ok(())
 }
 fn test_settings_match(tested: &Config, current: &Config, mail: bool) -> bool {
-    if mail {
-        tested.mail == current.mail
-    } else {
-        tested.calendar == current.calendar
-    }
+    tested.m365 == current.m365
+        && if mail {
+            tested.mail == current.mail
+        } else {
+            tested.calendar == current.calendar
+        }
 }
 
 fn settings_for_save(base: &Config, draft: &Config, page: Page, all: bool) -> Config {
@@ -1508,8 +1866,14 @@ fn settings_for_save(base: &Config, draft: &Config, page: Page, all: bool) -> Co
     let mut selected = base.clone();
     match page {
         Page::Weather => selected.weather = draft.weather.clone(),
-        Page::Calendar => selected.calendar = draft.calendar.clone(),
-        Page::Mail => selected.mail = draft.mail.clone(),
+        Page::Calendar => {
+            selected.calendar = draft.calendar.clone();
+            selected.m365 = draft.m365.clone();
+        }
+        Page::Mail => {
+            selected.mail = draft.mail.clone();
+            selected.m365 = draft.m365.clone();
+        }
         Page::Departures => {
             selected.departures = draft.departures.clone();
             selected.departure_slots = draft.departure_slots.clone();
@@ -1592,8 +1956,10 @@ fn merge_settings(latest: &mut Config, base: &Config, draft: &Config) {
     }
     macro_rules! fields {($group:ident,$($field:ident),+)=>{$(if draft.$group.$field!=base.$group.$field{latest.$group.$field=draft.$group.$field.clone();})+}}
     fields!(weather, place, favorites, refresh_secs);
+    fields!(m365, client_id, tenant, account);
     fields!(
         calendar,
+        provider,
         host,
         port,
         tls,
@@ -1604,6 +1970,7 @@ fn merge_settings(latest: &mut Config, base: &Config, draft: &Config) {
     );
     fields!(
         mail,
+        provider,
         host,
         port,
         security,
@@ -1651,6 +2018,7 @@ mod tests {
             notice: None,
             test: None,
             test_configuration: None,
+            sign_in: None,
             studio: Studio::new(Kind::Weather, &cfg),
             preview_frame: 0,
             hooked: false,

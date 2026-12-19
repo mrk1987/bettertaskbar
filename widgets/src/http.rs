@@ -27,6 +27,14 @@ pub fn agent() -> ureq::Agent {
     AGENT.get_or_init(|| build(false, false)).clone()
 }
 
+/// Agent for HTTPS APIs whose error replies carry the details worth showing
+/// (Microsoft sign-in and Graph): the caller reads the status itself.
+/// Certificates are always verified.
+pub fn api_agent() -> ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| build(false, true)).clone()
+}
+
 /// Identifies the app to MET Norway and Yr, as their terms of service ask.
 pub const USER_AGENT: &str = concat!(
     "BetterTaskbar/",

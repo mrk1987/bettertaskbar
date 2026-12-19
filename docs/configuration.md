@@ -21,6 +21,7 @@ their last settings and leave the file alone.
     "refresh_secs": 1800
   },
   "calendar": {
+    "provider": "caldav",      // "caldav" | "m365" (Microsoft 365)
     "host": "127.0.0.1",       // your CalDAV server or bridge
     "port": 8081,
     "tls": false,
@@ -30,6 +31,7 @@ their last settings and leave the file alone.
     "refresh_secs": 300
   },
   "mail": {
+    "provider": "imap",        // "imap" | "m365" (Microsoft 365)
     "host": "127.0.0.1",       // your IMAP server or Proton Mail Bridge
     "port": 1143,
     "security": "starttls",    // "starttls" | "tls" | "plain"
@@ -37,6 +39,11 @@ their last settings and leave the file alone.
     "password": "",            // IMAP password (the Bridge mailbox password)
     "refresh_secs": 120,
     "rotate_secs": 8
+  },
+  "m365": {                    // Microsoft 365, see microsoft-365.md
+    "client_id": "",           // Entra ID application (client) id
+    "tenant": "organizations",
+    "account": ""              // set by the dashboard when you sign in
   },
   "weather_widget":  { "placement": "taskbar", "visible": true, "x": 24, "y": 24, "tray_offset": 8,   "monitor": null },
   "calendar_widget": { "placement": "taskbar", "visible": true, "x": 24, "y": 24, "tray_offset": 116, "monitor": null },

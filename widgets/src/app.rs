@@ -255,6 +255,12 @@ impl Kind {
                     },
                 )
             }
+            Self::Calendar if crate::m365::is_m365(&cfg.calendar.provider) => {
+                "https://outlook.office.com/calendar/"
+            }
+            Self::Mail if crate::m365::is_m365(&cfg.mail.provider) => {
+                "https://outlook.office.com/mail/"
+            }
             Self::Calendar => "https://calendar.proton.me",
             Self::Mail => "https://mail.proton.me",
             Self::NowPlaying => "https://open.spotify.com/",

@@ -1,4 +1,4 @@
-//! IMAP unread rotator pill: Proton Mail icon + rotating unread subject.
+//! Unread rotator pill (IMAP or Microsoft 365): mail icon + rotating unread subject.
 
 use crate::i18n::{tr, trf};
 use std::sync::mpsc::{self, Receiver};
@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::config::{Config, MailCfg, SharedConfig};
+use crate::config::{Config, M365Cfg, MailCfg, SharedConfig};
 use crate::icons::IconCache;
 use crate::imap::Unread;
 use crate::widgets::calendar::{compact_width, two_lines_fixed};
@@ -24,15 +24,29 @@ pub struct MailWidget {
     shown: bool,
 }
 
-fn pick(c: &Config) -> (MailCfg, u64, bool) {
+fn pick(c: &Config) -> ((MailCfg, M365Cfg), u64, bool) {
     // rotate_secs only affects drawing; changing it must not trigger a fetch.
     let mut settings = c.mail.clone();
     settings.rotate_secs = 0;
-    (settings, c.mail.refresh_secs, !c.mail.username.is_empty())
+    let configured = if crate::m365::is_m365(&c.mail.provider) {
+        c.m365.signed_in()
+    } else {
+        !c.mail.username.is_empty()
+    };
+    ((settings, c.m365.clone()), c.mail.refresh_secs, configured)
 }
 
-fn fetch(cfg: &MailCfg) -> Result<(Unread, String), String> {
-    let unread = crate::imap::fetch(cfg)?;
+/// Unread mail from whichever source Mail is set to: IMAP or Microsoft 365.
+pub fn fetch_unread(mail: &MailCfg, m365: &M365Cfg) -> Result<Unread, String> {
+    if crate::m365::is_m365(&mail.provider) {
+        crate::m365::unread(m365)
+    } else {
+        crate::imap::fetch(mail)
+    }
+}
+
+fn fetch((cfg, m365): &(MailCfg, M365Cfg)) -> Result<(Unread, String), String> {
+    let unread = fetch_unread(cfg, m365)?;
     let summary = format!("{} unread", unread.count);
     Ok((unread, summary))
 }
@@ -102,7 +116,12 @@ impl Widget for MailWidget {
                 Update::Failed(reason) => self.notice = Some(reason),
                 Update::Unconfigured => {
                     self.unread = None;
-                    self.notice = Some(tr("Set mail login in widgets.json").into());
+                    let m365 = crate::m365::is_m365(&self.cfg.lock().unwrap().mail.provider);
+                    self.notice = Some(if m365 {
+                        tr("Sign in to Microsoft 365 in the dashboard").into()
+                    } else {
+                        tr("Set mail login in widgets.json").into()
+                    });
                 }
             }
         }

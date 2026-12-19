@@ -34,6 +34,21 @@ pub struct Fetched {
     pub bad_rules: usize,
 }
 
+/// Fetch from whichever source the calendar is set to: CalDAV or Microsoft 365.
+pub fn fetch_from(cfg: &CalendarCfg, m365: &crate::config::M365Cfg) -> Result<Fetched, String> {
+    if !crate::m365::is_m365(&cfg.provider) {
+        return fetch(cfg);
+    }
+    let now = Local::now();
+    let events = crate::m365::events(m365, now, now + Duration::days(LOOKAHEAD_DAYS))?;
+    Ok(Fetched {
+        lines: lines(&events, now),
+        calendars: 1,
+        events: events.len(),
+        bad_rules: 0,
+    })
+}
+
 pub fn fetch(cfg: &CalendarCfg) -> Result<Fetched, String> {
     let client = Client::new(cfg);
     let calendars = client.discover()?;

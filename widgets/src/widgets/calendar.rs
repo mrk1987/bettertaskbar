@@ -1,4 +1,4 @@
-//! CalDAV next-event pill: Proton Calendar icon + "Now" / "Next" lines.
+//! Next-event pill (CalDAV or Microsoft 365): calendar icon + "Now" / "Next" lines.
 
 use crate::i18n::tr;
 use std::sync::mpsc::{self, Receiver};
@@ -6,12 +6,13 @@ use std::sync::mpsc::{self, Receiver};
 use eframe::egui;
 
 use crate::caldav::Lines;
-use crate::config::{CalendarCfg, Config, SharedConfig};
+use crate::config::{CalendarCfg, Config, M365Cfg, SharedConfig};
 use crate::icons::IconCache;
 use crate::widgets::{Update, Widget};
 
 pub struct CalendarWidget {
     refresh: crate::widgets::RefreshRequest,
+    cfg: SharedConfig,
     rx: Receiver<Update<Lines>>,
     lines: Option<Lines>,
     /// Shown on the second line instead of "Next" while the server is failing
@@ -19,16 +20,21 @@ pub struct CalendarWidget {
     notice: Option<String>,
 }
 
-fn pick(c: &Config) -> (CalendarCfg, u64, bool) {
+fn pick(c: &Config) -> ((CalendarCfg, M365Cfg), u64, bool) {
+    let configured = if crate::m365::is_m365(&c.calendar.provider) {
+        c.m365.signed_in()
+    } else {
+        !c.calendar.username.is_empty()
+    };
     (
-        c.calendar.clone(),
+        (c.calendar.clone(), c.m365.clone()),
         c.calendar.refresh_secs,
-        !c.calendar.username.is_empty(),
+        configured,
     )
 }
 
-fn fetch(cfg: &CalendarCfg) -> Result<(Lines, String), String> {
-    let f = crate::caldav::fetch(cfg)?;
+fn fetch((cfg, m365): &(CalendarCfg, M365Cfg)) -> Result<(Lines, String), String> {
+    let f = crate::caldav::fetch_from(cfg, m365)?;
     let mut summary = format!(
         "{} calendars, {} events in the next 14 days",
         f.calendars, f.events
@@ -45,9 +51,10 @@ fn fetch(cfg: &CalendarCfg) -> Result<(Lines, String), String> {
 impl CalendarWidget {
     pub fn new(cfg: SharedConfig) -> Self {
         let (tx, rx) = mpsc::channel();
-        let refresh = crate::widgets::poll("calendar", cfg, tx, pick, fetch);
+        let refresh = crate::widgets::poll("calendar", cfg.clone(), tx, pick, fetch);
         Self {
             refresh,
+            cfg,
             rx,
             lines: None,
             notice: Some(tr("Loading…").into()),
@@ -153,7 +160,12 @@ impl Widget for CalendarWidget {
                 Update::Failed(reason) => self.notice = Some(reason),
                 Update::Unconfigured => {
                     self.lines = None;
-                    self.notice = Some(tr("Set calendar login in widgets.json").into());
+                    let m365 = crate::m365::is_m365(&self.cfg.lock().unwrap().calendar.provider);
+                    self.notice = Some(if m365 {
+                        tr("Sign in to Microsoft 365 in the dashboard").into()
+                    } else {
+                        tr("Set calendar login in widgets.json").into()
+                    });
                 }
             }
         }
@@ -185,9 +197,10 @@ impl Widget for CalendarWidget {
 impl CalendarWidget {
     /// Fixed sample data for the README banner (`single.rs`, `readme_banner`):
     /// no thread, no network, nothing from the user's own accounts.
-    pub fn sample() -> Self {
+    pub fn sample(cfg: SharedConfig) -> Self {
         Self {
             refresh: Default::default(),
+            cfg,
             rx: mpsc::channel().1,
             lines: Some(Lines {
                 now: None,
