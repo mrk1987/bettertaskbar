@@ -48,8 +48,8 @@ impl Page {
     pub fn of(kind: Kind) -> Self {
         match kind {
             Kind::Weather => Self::Weather,
-            Kind::Calendar => Self::Calendar,
-            Kind::Mail => Self::Mail,
+            Kind::Calendar(_) => Self::Calendar,
+            Kind::Mail(_) => Self::Mail,
             Kind::NowPlaying => Self::NowPlaying,
             Kind::Departures(_) => Self::Departures,
             Kind::News => Self::News,
@@ -211,7 +211,7 @@ pub fn open_action(kind: Kind, action: Option<crate::click_action::Action>) {
 struct SignIn {
     /// Started from the Mail page (else Calendar): that page's source is
     /// switched to Microsoft 365 when it succeeds.
-    mail: bool,
+    kind: Kind,
     /// The settings signed in with.
     with: config::M365Cfg,
     rx: Receiver<SignInEvent>,
@@ -224,7 +224,7 @@ struct SignIn {
 
 enum SignInEvent {
     Code(crate::m365::Prompt),
-    Done(Result<String, String>),
+    Done(Result<crate::m365::CompletedSignIn, String>),
 }
 
 struct Dashboard {
@@ -239,9 +239,11 @@ struct Dashboard {
     /// just typed is not dropped before the next number follows it.
     lines_text: String,
     dep_slot: u8,
+    mail_slot: u8,
+    calendar_slot: u8,
     notice: Option<(bool, String)>,
     test: Option<Receiver<Result<String, String>>>,
-    test_configuration: Option<(bool, Config)>,
+    test_configuration: Option<(Kind, Config)>,
     sign_in: Option<SignIn>,
     studio: Studio,
     #[cfg(debug_assertions)]
@@ -267,6 +269,8 @@ impl Dashboard {
             new_feed: Default::default(),
             lines_text: String::new(),
             dep_slot: 0,
+            mail_slot: 0,
+            calendar_slot: 0,
             notice: None,
             test: None,
             test_configuration: None,
@@ -293,8 +297,8 @@ impl Dashboard {
     fn focus_page(&mut self, code: usize) {
         if let Some((page, kind)) = decode_page_request(code) {
             self.page = page;
-            if let Some(Kind::Departures(slot)) = kind {
-                self.select_departure_slot(slot);
+            if let Some(kind) = kind {
+                self.select_slot(kind);
             }
         }
     }
@@ -316,7 +320,9 @@ impl Dashboard {
     fn dirty(&self) -> bool {
         self.base.weather != self.draft.weather
             || self.base.calendar != self.draft.calendar
+            || self.base.calendar_slots != self.draft.calendar_slots
             || self.base.mail != self.draft.mail
+            || self.base.mail_slots != self.draft.mail_slots
             || self.base.m365 != self.draft.m365
             || self.base.departures != self.draft.departures
             || self.base.departure_slots != self.draft.departure_slots
@@ -361,20 +367,39 @@ impl Dashboard {
                 };
                 self.base.weather = draft.weather.clone();
                 self.base.calendar = draft.calendar.clone();
+                if all || self.page == Page::Calendar {
+                    let saved = self.cfg.lock().unwrap().calendar_slots.clone();
+                    self.base.calendar_slots.clone_from(&saved);
+                    self.draft.calendar_slots = saved;
+                }
                 self.base.mail = draft.mail.clone();
+                if all || self.page == Page::Mail {
+                    let saved = self.cfg.lock().unwrap().mail_slots.clone();
+                    self.base.mail_slots.clone_from(&saved);
+                    self.draft.mail_slots = saved;
+                }
                 if sign_out_error.is_none() {
                     self.base.m365 = draft.m365.clone();
                 }
                 self.base.departures = draft.departures.clone();
-                self.base.departure_slots = draft.departure_slots.clone();
-                self.base.news = draft.news.clone();
-                for kind in crate::app::user_facing_kinds(&draft) {
-                    if !kind.exists(&self.base) {
-                        continue;
-                    }
-                    kind.state_mut(&mut self.base).double_click =
-                        kind.state(&draft).double_click.clone();
+                if all || self.page == Page::Departures {
+                    let saved = self.cfg.lock().unwrap().departure_slots.clone();
+                    self.base.departure_slots.clone_from(&saved);
+                    self.draft.departure_slots = saved;
                 }
+                self.base.news = draft.news.clone();
+                let latest = self.cfg.lock().unwrap();
+                for kind in crate::app::user_facing_kinds(&latest) {
+                    if (all || page_includes_widget(self.page, kind))
+                        && kind.exists(&self.base)
+                        && kind.exists(&self.draft)
+                    {
+                        let action = kind.state(&latest).double_click.clone();
+                        kind.state_mut(&mut self.base).double_click = action.clone();
+                        kind.state_mut(&mut self.draft).double_click = action;
+                    }
+                }
+                drop(latest);
                 let saved = sign_out_error.is_none();
                 self.notice = Some(match sign_out_error {
                     Some(error) => (false, error),
@@ -398,6 +423,7 @@ impl Dashboard {
         self.last_refresh = std::time::Instant::now();
         config::refresh(&self.cfg);
         let fresh = self.cfg.lock().unwrap().clone();
+        self.cancel_missing_slot_work(&fresh);
         macro_rules! sync {
             ($field:ident) => {
                 if self.draft.$field == self.base.$field {
@@ -408,10 +434,24 @@ impl Dashboard {
         }
         sync!(weather);
         sync!(calendar);
+        refresh_slots(
+            &mut self.base.calendar_slots,
+            &mut self.draft.calendar_slots,
+            &fresh.calendar_slots,
+        );
         sync!(mail);
+        refresh_slots(
+            &mut self.base.mail_slots,
+            &mut self.draft.mail_slots,
+            &fresh.mail_slots,
+        );
         sync!(m365);
         sync!(departures);
-        sync!(departure_slots);
+        refresh_slots(
+            &mut self.base.departure_slots,
+            &mut self.draft.departure_slots,
+            &fresh.departure_slots,
+        );
         if !Kind::Departures(self.dep_slot).exists(&self.draft) {
             self.select_departure_slot(0);
         }
@@ -453,7 +493,7 @@ impl Dashboard {
                     true,
                     trf(
                         "{widget} double-click action saved.",
-                        &[("widget", &kind.label())],
+                        &[("widget", &kind.display_name(&self.draft))],
                     ),
                 ));
             }
@@ -521,6 +561,137 @@ impl Dashboard {
             });
         });
     }
+    fn widget_toggle(&mut self, ui: &mut egui::Ui, kind: Kind) {
+        let mut enabled = kind.state(&self.cfg.lock().unwrap()).enabled;
+        if style::toggle(ui, &mut enabled).changed() {
+            let result = config::try_update_checked(&self.cfg, |c| {
+                if !kind.exists(c) {
+                    return Err(tr("This pill no longer exists.").into());
+                }
+                let state = kind.state_mut(c);
+                state.enabled = enabled;
+                state.visible = enabled;
+                Ok(())
+            });
+            if let Err(error) = result {
+                self.notice = Some((false, error));
+            }
+        }
+    }
+
+    fn select_slot(&mut self, kind: Kind) {
+        match kind {
+            Kind::Mail(slot) => self.mail_slot = slot,
+            Kind::Calendar(slot) => self.calendar_slot = slot,
+            Kind::Departures(slot) => self.select_departure_slot(slot),
+            _ => {}
+        }
+    }
+
+    fn add_slot(&mut self, family: fn(u8) -> Kind) {
+        let mut added = 0;
+        let result = config::try_update_checked(&self.cfg, |latest| {
+            added = match family(0) {
+                Kind::Mail(_) => latest.add_mail_slot(),
+                Kind::Calendar(_) => latest.add_calendar_slot(),
+                Kind::Departures(_) => latest.add_departure_slot(),
+                _ => unreachable!(),
+            }
+            .ok_or_else(|| tr("All pill slots are in use.").to_owned())?;
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.notice = Some((false, error));
+            return;
+        }
+        let kind = family(added);
+        let latest = self.cfg.lock().unwrap();
+        for target in [&mut self.base, &mut self.draft] {
+            match kind {
+                Kind::Mail(slot) => {
+                    target
+                        .mail_slots
+                        .insert(slot, latest.mail_slots[&slot].clone());
+                }
+                Kind::Calendar(slot) => {
+                    target
+                        .calendar_slots
+                        .insert(slot, latest.calendar_slots[&slot].clone());
+                }
+                Kind::Departures(slot) => {
+                    target
+                        .departure_slots
+                        .insert(slot, latest.departure_slots[&slot].clone());
+                }
+                _ => unreachable!(),
+            }
+        }
+        drop(latest);
+        self.page = Page::of(kind);
+        self.select_slot(kind);
+    }
+
+    fn slot_row(&mut self, ui: &mut egui::Ui, family: fn(u8) -> Kind, limit: u8, selected: u8) {
+        ui.horizontal_wrapped(|ui| {
+            for slot in 0..limit {
+                let kind = family(slot);
+                if kind.exists(&self.draft)
+                    && ui
+                        .selectable_label(selected == slot, (slot + 1).to_string())
+                        .on_hover_text(kind.display_name(&self.draft))
+                        .clicked()
+                {
+                    self.select_slot(kind);
+                }
+            }
+            if ui.button("+").on_hover_text(tr("Add")).clicked() {
+                self.add_slot(family);
+            }
+            if selected != 0 && ui.button(tr("Remove this pill")).clicked() {
+                self.remove_slot(family(selected));
+                self.select_slot(family(0));
+            }
+        });
+        ui.add_space(12.0);
+    }
+
+    fn remove_slot(&mut self, kind: Kind) {
+        match kind {
+            Kind::Mail(slot) => {
+                self.draft.mail_slots.remove(&slot);
+            }
+            Kind::Calendar(slot) => {
+                self.draft.calendar_slots.remove(&slot);
+            }
+            Kind::Departures(slot) => self.draft.remove_departure_slot(slot),
+            _ => unreachable!(),
+        }
+        self.cancel_slot_work(|target| target == kind);
+    }
+
+    fn cancel_missing_slot_work(&mut self, fresh: &Config) {
+        self.cancel_slot_work(|kind| !kind.exists(fresh));
+    }
+
+    fn cancel_slot_work(&mut self, removed: impl Fn(Kind) -> bool) {
+        if self.sign_in.as_ref().is_some_and(|work| removed(work.kind)) {
+            self.sign_in
+                .take()
+                .unwrap()
+                .cancel
+                .store(true, Ordering::SeqCst);
+        }
+        if self
+            .test_configuration
+            .as_ref()
+            .is_some_and(|(kind, _)| removed(*kind))
+        {
+            self.test = None;
+            self.test_configuration = None;
+            self.notice = None;
+        }
+    }
+
     fn widgets(&mut self, ui: &mut egui::Ui, usage_only: bool) {
         style::heading(
             ui,
@@ -535,6 +706,20 @@ impl Dashboard {
                 tr("Choose what lives on your taskbar. Each widget has its own settings and theme.")
             },
         );
+        if !usage_only {
+            ui.menu_button(tr("Add widget"), |ui| {
+                for family in [
+                    Kind::Mail as fn(u8) -> Kind,
+                    Kind::Calendar,
+                    Kind::Departures,
+                ] {
+                    if ui.button(family(0).label()).clicked() {
+                        self.add_slot(family);
+                        ui.close();
+                    }
+                }
+            });
+        }
         let current = self.cfg.lock().unwrap().clone();
         if usage_only {
             style::group(ui, |ui| {
@@ -580,20 +765,7 @@ impl Dashboard {
                         ui.label(egui::RichText::new(description(kind)).color(style::MUTED));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut enabled = kind.state(&current).enabled;
-                        if style::toggle(ui, &mut enabled).changed() {
-                            let result = config::try_update(&self.cfg, |c| {
-                                if !kind.exists(c) {
-                                    return;
-                                }
-                                let state = kind.state_mut(c);
-                                state.enabled = enabled;
-                                state.visible = enabled;
-                            });
-                            if let Err(e) = result {
-                                self.notice = Some((false, e));
-                            }
-                        }
+                        self.widget_toggle(ui, kind);
                     });
                 });
                 ui.horizontal(|ui| {
@@ -603,9 +775,7 @@ impl Dashboard {
                         && ui.button(tr("Settings")).clicked()
                     {
                         self.page = Page::of(kind);
-                        if let Kind::Departures(slot) = kind {
-                            self.select_departure_slot(slot);
-                        }
+                        self.select_slot(kind);
                     }
                     if ui.button(tr("Edit theme")).clicked() {
                         self.studio.select(kind, &current);
@@ -768,7 +938,10 @@ impl Dashboard {
             tr("Weather"),
             tr("Choose a place, keep favorites, or enter coordinates."),
         );
-        style::group(ui, |ui| self.action_settings(ui, Kind::Weather));
+        style::group(ui, |ui| {
+            self.widget_toggle(ui, Kind::Weather);
+            self.action_settings(ui, Kind::Weather);
+        });
         ui.add_space(12.0);
         style::group(ui, |ui| {
             if let Some(place) = &mut self.draft.weather.place {
@@ -850,23 +1023,66 @@ impl Dashboard {
         });
     }
     fn connection(&mut self, ui: &mut egui::Ui, mail: bool) {
+        let (family, limit, selected) = if mail {
+            (
+                Kind::Mail as fn(u8) -> Kind,
+                config::MAIL_SLOTS,
+                self.mail_slot,
+            )
+        } else {
+            (
+                Kind::Calendar as fn(u8) -> Kind,
+                config::CALENDAR_SLOTS,
+                self.calendar_slot,
+            )
+        };
+        if !family(selected).exists(&self.draft) {
+            self.select_slot(family(0));
+        }
+        let slot = if mail {
+            self.mail_slot
+        } else {
+            self.calendar_slot
+        };
+        let kind = family(slot);
+        let microsoft = if mail {
+            crate::m365::is_m365(&self.draft.mail_for(slot).unwrap().provider)
+        } else {
+            crate::m365::is_m365(&self.draft.calendar_for(slot).unwrap().provider)
+        };
         style::heading(
             ui,
-            if mail { tr("Mail") } else { tr("Calendar") },
-            if mail {
+            &kind.display_name(&self.draft),
+            if microsoft {
+                tr("Connect a Microsoft 365 account.")
+            } else if mail {
                 tr("Connect an IMAP server, such as Proton Mail Bridge.")
             } else {
                 tr("Connect a CalDAV server, such as iOxide.")
             },
         );
+        self.slot_row(ui, family, limit, slot);
+        let slot = if mail {
+            self.mail_slot
+        } else {
+            self.calendar_slot
+        };
+        let kind = family(slot);
+        self.widget_toggle(ui, kind);
         style::group(ui, |ui| {
-            self.action_settings(ui, if mail { Kind::Mail } else { Kind::Calendar })
+            let name = if mail {
+                &mut self.draft.mail_for_mut(slot).unwrap().name
+            } else {
+                &mut self.draft.calendar_for_mut(slot).unwrap().name
+            };
+            style::field(ui, tr("Name"), name, false);
+            self.action_settings(ui, kind);
         });
         ui.add_space(12.0);
         let m365 = style::group(ui, |ui| {
             let (provider, choices): (&mut String, [(&str, &str); 2]) = if mail {
                 (
-                    &mut self.draft.mail.provider,
+                    &mut self.draft.mail_for_mut(slot).unwrap().provider,
                     [
                         ("imap", tr("IMAP (Proton Mail Bridge)")),
                         (crate::m365::PROVIDER, "Microsoft 365"),
@@ -874,14 +1090,14 @@ impl Dashboard {
                 )
             } else {
                 (
-                    &mut self.draft.calendar.provider,
+                    &mut self.draft.calendar_for_mut(slot).unwrap().provider,
                     [
                         ("caldav", tr("CalDAV (iOxide)")),
                         (crate::m365::PROVIDER, "Microsoft 365"),
                     ],
                 )
             };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(tr("Source"));
                 let current = choices
                     .iter()
@@ -904,29 +1120,31 @@ impl Dashboard {
         });
         ui.add_space(12.0);
         if m365 {
-            self.m365_settings(ui, mail);
+            self.m365_settings(ui, kind);
         }
         style::group(ui, |ui| {
             if m365 {
-                let c = if mail {
-                    &mut self.draft.mail.refresh_secs
+                let (refresh, rotate) = if mail {
+                    let c = self.draft.mail_for_mut(slot).unwrap();
+                    (&mut c.refresh_secs, Some(&mut c.rotate_secs))
                 } else {
-                    &mut self.draft.calendar.refresh_secs
+                    (
+                        &mut self.draft.calendar_for_mut(slot).unwrap().refresh_secs,
+                        None,
+                    )
                 };
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Refresh interval (seconds)"));
-                    ui.add(egui::DragValue::new(c).range(30..=86400));
-                    if mail {
+                    ui.add(egui::DragValue::new(refresh).range(30..=86400));
+                    if let Some(rotate) = rotate {
                         ui.label(tr("Rotate subject (seconds)"));
-                        ui.add(
-                            egui::DragValue::new(&mut self.draft.mail.rotate_secs).range(1..=3600),
-                        );
+                        ui.add(egui::DragValue::new(rotate).range(1..=3600));
                     }
                 });
             } else if mail {
-                let c = &mut self.draft.mail;
+                let c = self.draft.mail_for_mut(slot).unwrap();
                 style::field(ui, tr("Server"), &mut c.host, false);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Port"));
                     ui.add(egui::DragValue::new(&mut c.port).range(1..=65535));
                     ui.label(tr("Connection"));
@@ -940,16 +1158,16 @@ impl Dashboard {
                 });
                 style::field(ui, tr("Username"), &mut c.username, false);
                 style::field(ui, tr("Password"), &mut c.password, true);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Refresh (seconds)"));
                     ui.add(egui::DragValue::new(&mut c.refresh_secs).range(30..=86400));
                     ui.label(tr("Rotate subject (seconds)"));
                     ui.add(egui::DragValue::new(&mut c.rotate_secs).range(1..=3600));
                 });
             } else {
-                let c = &mut self.draft.calendar;
+                let c = self.draft.calendar_for_mut(slot).unwrap();
                 style::field(ui, tr("Server"), &mut c.host, false);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Port"));
                     ui.add(egui::DragValue::new(&mut c.port).range(1..=65535));
                     ui.checkbox(&mut c.tls, tr("Use TLS (HTTPS)"));
@@ -957,7 +1175,7 @@ impl Dashboard {
                 style::field(ui, tr("Calendar path"), &mut c.path, false);
                 style::field(ui, tr("Username"), &mut c.username, false);
                 style::field(ui, tr("Password"), &mut c.password, true);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Refresh interval (seconds)"));
                     ui.add(egui::DragValue::new(&mut c.refresh_secs).range(30..=86400));
                 });
@@ -985,30 +1203,33 @@ impl Dashboard {
             }
             let (tx, rx) = mpsc::channel();
             self.test = Some(rx);
-            self.test_configuration = Some((mail, draft.clone()));
+            self.test_configuration = Some((kind, draft.clone()));
             self.notice = Some((true, tr("Testing connection…").into()));
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
                 let result = if mail {
-                    crate::widgets::mail::fetch_unread(&draft.mail, &draft.m365).map(|u| {
-                        trf(
-                            "Connected. {count} unread messages.",
-                            &[("count", &u.count)],
-                        )
-                    })
+                    crate::widgets::mail::fetch_unread(draft.mail_for(slot).unwrap(), &draft.m365)
+                        .map(|u| {
+                            trf(
+                                "Connected. {count} unread messages.",
+                                &[("count", &u.count)],
+                            )
+                        })
                 } else {
-                    crate::caldav::fetch_from(&draft.calendar, &draft.m365).map(|f| {
-                        trf(
-                            "Connected. {calendars} calendars, {events} upcoming events.",
-                            &[("calendars", &f.calendars), ("events", &f.events)],
-                        )
-                    })
+                    crate::caldav::fetch_from(draft.calendar_for(slot).unwrap(), &draft.m365).map(
+                        |f| {
+                            trf(
+                                "Connected. {calendars} calendars, {events} upcoming events.",
+                                &[("calendars", &f.calendars), ("events", &f.events)],
+                            )
+                        },
+                    )
                 };
                 let result = result.map_err(|error| {
                     let secret = if mail {
-                        &draft.mail.password
+                        &draft.mail_for(slot).unwrap().password
                     } else {
-                        &draft.calendar.password
+                        &draft.calendar_for(slot).unwrap().password
                     };
                     if secret.is_empty() {
                         error
@@ -1026,7 +1247,7 @@ impl Dashboard {
     }
 
     /// Microsoft 365 app id, tenant and sign-in, shared by Mail and Calendar.
-    fn m365_settings(&mut self, ui: &mut egui::Ui, mail: bool) {
+    fn m365_settings(&mut self, ui: &mut egui::Ui, kind: Kind) {
         style::group(ui, |ui| {
             let busy = self.sign_in.is_some();
             ui.add_enabled_ui(!busy, |ui| {
@@ -1102,14 +1323,14 @@ impl Dashboard {
                 ui.label(tr("Not signed in."));
                 ui.horizontal(|ui| {
                     if ui.button(tr("Sign in with browser")).clicked() {
-                        self.m365_sign_in(ui.ctx(), mail, false);
+                        self.m365_sign_in(ui.ctx(), kind, false);
                     }
                     if ui
                         .button(tr("Sign in with a code"))
                         .on_hover_text(tr("For when the browser sign-in cannot reach this PC. Some organisations block this method."))
                         .clicked()
                     {
-                        self.m365_sign_in(ui.ctx(), mail, true);
+                        self.m365_sign_in(ui.ctx(), kind, true);
                     }
                 });
             }
@@ -1122,7 +1343,7 @@ impl Dashboard {
         ui.add_space(12.0);
     }
 
-    fn m365_sign_in(&mut self, ctx: &egui::Context, mail: bool, with_code: bool) {
+    fn m365_sign_in(&mut self, ctx: &egui::Context, kind: Kind, with_code: bool) {
         let with = self.draft.m365.clone();
         if !crate::m365::valid_client_id(&with.client_id) {
             self.notice = Some((false, tr("Enter the application (client) ID from Microsoft Entra ID; it looks like 0b1e6f2a-4c3d-….").into()));
@@ -1169,7 +1390,7 @@ impl Dashboard {
             });
         }
         self.sign_in = Some(SignIn {
-            mail,
+            kind,
             with,
             rx,
             cancel,
@@ -1199,9 +1420,9 @@ impl Dashboard {
             }
             SignInEvent::Done(result) => result,
         };
-        let SignIn { mail, mut with, .. } = self.sign_in.take().unwrap();
-        let account = match result {
-            Ok(account) => account,
+        let SignIn { kind, mut with, .. } = self.sign_in.take().unwrap();
+        let completed = match result {
+            Ok(completed) => completed,
             Err(e) => {
                 self.notice = Some((
                     false,
@@ -1210,32 +1431,25 @@ impl Dashboard {
                 return;
             }
         };
-        with.account = account;
-        let saved = config::try_update(&self.cfg, |c| {
-            c.m365 = with.clone();
-            if mail {
-                c.mail.provider = crate::m365::PROVIDER.into();
-            } else {
-                c.calendar.provider = crate::m365::PROVIDER.into();
-            }
-        });
-        // Only mirror the save into base/draft when it landed. Otherwise
-        // the UI would claim a sign-in that widgets.json does not hold,
-        // and base == draft would make a later Save skip it for good.
+        with.account = completed.account().to_owned();
+        let saved = if kind.exists(&self.draft) {
+            config::save_sign_in(&self.cfg, completed, |c| apply_sign_in(c, kind, &with))
+        } else {
+            Err(tr("This pill no longer exists.").into())
+        };
         if saved.is_ok() {
             for c in [&mut self.base, &mut self.draft] {
-                c.m365 = with.clone();
-                if mail {
-                    c.mail.provider = crate::m365::PROVIDER.into();
-                } else {
-                    c.calendar.provider = crate::m365::PROVIDER.into();
-                }
+                let _ = apply_sign_in(c, kind, &with);
             }
         }
         self.notice = Some(match saved {
             Ok(()) => (
                 true,
-                trf("Signed in as {account}.", &[("account", &with.account)]),
+                format!(
+                    "{}: {}",
+                    kind.display_name(&self.draft),
+                    trf("Signed in as {account}.", &[("account", &with.account)]),
+                ),
             ),
             Err(e) => (false, e),
         });
@@ -1262,7 +1476,10 @@ impl Dashboard {
             tr("Now Playing"),
             tr("Shows what Windows’ own media controls show: Spotify, browsers, Media Player and other apps that report playback."),
         );
-        style::group(ui, |ui| self.action_settings(ui, Kind::NowPlaying));
+        style::group(ui, |ui| {
+            self.widget_toggle(ui, Kind::NowPlaying);
+            self.action_settings(ui, Kind::NowPlaying);
+        });
         ui.add_space(12.0);
         style::group(ui, |ui| {
             ui.colored_label(
@@ -1288,43 +1505,16 @@ impl Dashboard {
     }
 
     fn departures(&mut self, ui: &mut egui::Ui) {
-        style::heading(
-            ui,
-            tr("Next Departure"),
-            tr("Upcoming departures from a saved stop, with a traffic level for the route."),
-        );
         if !Kind::Departures(self.dep_slot).exists(&self.draft) {
             self.select_departure_slot(0);
         }
-        ui.horizontal_wrapped(|ui| {
-            for slot in 0..config::DEPARTURE_SLOTS {
-                let kind = Kind::Departures(slot);
-                if kind.exists(&self.draft)
-                    && ui
-                        .selectable_label(self.dep_slot == slot, (slot + 1).to_string())
-                        .on_hover_text(kind.display_name(&self.draft))
-                        .clicked()
-                {
-                    self.select_departure_slot(slot);
-                }
-            }
-            let can_add = (1..config::DEPARTURE_SLOTS)
-                .any(|slot| !Kind::Departures(slot).exists(&self.draft));
-            if ui
-                .add_enabled(can_add, egui::Button::new("+"))
-                .on_hover_text(tr("Add"))
-                .clicked()
-            {
-                if let Some(slot) = self.draft.add_departure_slot() {
-                    self.select_departure_slot(slot);
-                }
-            }
-            if self.dep_slot != 0 && ui.button(tr("Remove this pill")).clicked() {
-                self.draft.remove_departure_slot(self.dep_slot);
-                self.select_departure_slot(0);
-            }
-        });
-        ui.add_space(12.0);
+        style::heading(
+            ui,
+            &Kind::Departures(self.dep_slot).display_name(&self.draft),
+            tr("Upcoming departures from a saved stop, with a traffic level for the route."),
+        );
+        self.slot_row(ui, Kind::Departures, config::DEPARTURE_SLOTS, self.dep_slot);
+        self.widget_toggle(ui, Kind::Departures(self.dep_slot));
         style::group(ui, |ui| {
             self.action_settings(ui, Kind::Departures(self.dep_slot))
         });
@@ -1453,7 +1643,10 @@ impl Dashboard {
             tr("News"),
             tr("Rotating headlines with their source and age. Double-click opens the headline on screen."),
         );
-        style::group(ui, |ui| self.action_settings(ui, Kind::News));
+        style::group(ui, |ui| {
+            self.widget_toggle(ui, Kind::News);
+            self.action_settings(ui, Kind::News);
+        });
         ui.add_space(12.0);
         style::group(ui, |ui| {
             ui.label(egui::RichText::new(tr("Sources")).size(16.0).strong());
@@ -1585,14 +1778,20 @@ impl eframe::App for Dashboard {
             match rx.try_recv() {
                 Ok(result) => {
                     self.test = None;
-                    let stale = self
-                        .test_configuration
-                        .take()
-                        .is_some_and(|(mail, tested)| {
-                            !test_settings_match(&tested, &self.draft, mail)
-                        });
-                    self.notice = Some(if stale {
-                        (false,tr("Settings changed during the test. Test again to check the current settings.").into())
+                    config::refresh(&self.cfg);
+                    let tested_kind = self.test_configuration.take();
+                    self.notice = Some(if let Some((kind, tested)) = tested_kind {
+                        if !kind.exists(&self.draft) || !kind.exists(&self.cfg.lock().unwrap()) {
+                            (false, tr("This pill no longer exists.").into())
+                        } else if !test_settings_match(&tested, &self.draft, kind) {
+                            (false, tr("Settings changed during the test. Test again to check the current settings.").into())
+                        } else {
+                            let name = kind.display_name(&self.draft);
+                            match result {
+                                Ok(message) => (true, format!("{name}: {message}")),
+                                Err(error) => (false, format!("{name}: {error}")),
+                            }
+                        }
                     } else {
                         match result {
                             Ok(s) => (true, s),
@@ -1749,8 +1948,8 @@ pub fn run(page: Page) {
 fn description(kind: Kind) -> &'static str {
     match kind {
         Kind::Weather => tr("Forecast, temperatures and precipitation"),
-        Kind::Calendar => tr("What is on now and what comes next"),
-        Kind::Mail => tr("Unread count and rotating message subjects"),
+        Kind::Calendar(_) => tr("What is on now and what comes next"),
+        Kind::Mail(_) => tr("Unread count and rotating message subjects"),
         Kind::NowPlaying => tr("Track, artist and playback state from Windows media"),
         Kind::Departures(_) => tr("Next bus, tram, metro, train or boat, with a traffic level"),
         Kind::News => tr("Rotating headlines from news feeds you choose"),
@@ -1766,53 +1965,59 @@ fn validate(c: &Config) -> Result<(), String> {
         kind.state(c)
             .double_click
             .resolve(kind, c)
-            .map_err(|e| format!("{}: {e}", kind.label()))?;
+            .map_err(|e| format!("{}: {e}", kind.display_name(c)))?;
     }
-    for host in [&c.calendar.host, &c.mail.host] {
-        if host.trim().is_empty() || host.contains(['\r', '\n', '/', '\\']) {
-            return Err(tr("Enter a server hostname or IP address, without a URL or path.").into());
+    for slot in 0..config::MAIL_SLOTS.max(config::CALENDAR_SLOTS) {
+        let mail = c.mail_for(slot).unwrap_or(&c.mail);
+        let calendar = c.calendar_for(slot).unwrap_or(&c.calendar);
+        for host in [&calendar.host, &mail.host] {
+            if host.trim().is_empty() || host.contains(['\r', '\n', '/', '\\']) {
+                return Err(
+                    tr("Enter a server hostname or IP address, without a URL or path.").into(),
+                );
+            }
         }
-    }
-    if c.calendar.port == 0 || c.mail.port == 0 {
-        return Err(tr("Server ports must be between 1 and 65535.").into());
-    }
-    if [
-        &c.calendar.username,
-        &c.calendar.password,
-        &c.mail.username,
-        &c.mail.password,
-    ]
-    .iter()
-    .any(|s| s.contains(['\r', '\n']))
-    {
-        return Err(tr("Usernames and passwords cannot contain line breaks.").into());
-    }
-    if !["starttls", "tls", "plain", "none"]
-        .contains(&c.mail.security.to_ascii_lowercase().as_str())
-    {
-        return Err(tr("Choose STARTTLS, TLS or plain for the mail connection.").into());
-    }
-    if !["imap", crate::m365::PROVIDER]
-        .contains(&c.mail.provider.trim().to_ascii_lowercase().as_str())
-        || !["caldav", crate::m365::PROVIDER]
-            .contains(&c.calendar.provider.trim().to_ascii_lowercase().as_str())
-    {
-        return Err(tr("Choose a source for Mail and Calendar.").into());
-    }
-    if crate::m365::is_m365(&c.mail.provider) || crate::m365::is_m365(&c.calendar.provider) {
-        if !crate::m365::valid_client_id(&c.m365.client_id) {
-            return Err(tr("Enter the application (client) ID from Microsoft Entra ID; it looks like 0b1e6f2a-4c3d-….").into());
+        if calendar.port == 0 || mail.port == 0 {
+            return Err(tr("Server ports must be between 1 and 65535.").into());
         }
-        if !crate::m365::valid_tenant(&c.m365.tenant) {
-            return Err(tr("Enter “organizations”, or your tenant’s domain or ID.").into());
+        if [
+            &calendar.username,
+            &calendar.password,
+            &mail.username,
+            &mail.password,
+        ]
+        .iter()
+        .any(|s| s.contains(['\r', '\n']))
+        {
+            return Err(tr("Usernames and passwords cannot contain line breaks.").into());
         }
-    }
-    if !(1800..=86400).contains(&c.weather.refresh_secs)
-        || !(30..=86400).contains(&c.calendar.refresh_secs)
-        || !(30..=86400).contains(&c.mail.refresh_secs)
-        || !(1..=3600).contains(&c.mail.rotate_secs)
-    {
-        return Err(tr("Choose a weather refresh from 1800–86400 seconds, mail/calendar refresh from 30–86400 seconds, and subject rotation from 1–3600 seconds.").into());
+        if !["starttls", "tls", "plain", "none"]
+            .contains(&mail.security.to_ascii_lowercase().as_str())
+        {
+            return Err(tr("Choose STARTTLS, TLS or plain for the mail connection.").into());
+        }
+        if !["imap", crate::m365::PROVIDER]
+            .contains(&mail.provider.trim().to_ascii_lowercase().as_str())
+            || !["caldav", crate::m365::PROVIDER]
+                .contains(&calendar.provider.trim().to_ascii_lowercase().as_str())
+        {
+            return Err(tr("Choose a source for Mail and Calendar.").into());
+        }
+        if crate::m365::is_m365(&mail.provider) || crate::m365::is_m365(&calendar.provider) {
+            if !crate::m365::valid_client_id(&c.m365.client_id) {
+                return Err(tr("Enter the application (client) ID from Microsoft Entra ID; it looks like 0b1e6f2a-4c3d-….").into());
+            }
+            if !crate::m365::valid_tenant(&c.m365.tenant) {
+                return Err(tr("Enter “organizations”, or your tenant’s domain or ID.").into());
+            }
+        }
+        if !(1800..=86400).contains(&c.weather.refresh_secs)
+            || !(30..=86400).contains(&calendar.refresh_secs)
+            || !(30..=86400).contains(&mail.refresh_secs)
+            || !(1..=3600).contains(&mail.rotate_secs)
+        {
+            return Err(tr("Choose a weather refresh from 1800–86400 seconds, mail/calendar refresh from 30–86400 seconds, and subject rotation from 1–3600 seconds.").into());
+        }
     }
     for slot in 0..config::DEPARTURE_SLOTS {
         let Some(departures) = c.departures_for(slot) else {
@@ -1852,12 +2057,42 @@ fn validate(c: &Config) -> Result<(), String> {
     }
     Ok(())
 }
-fn test_settings_match(tested: &Config, current: &Config, mail: bool) -> bool {
-    tested.m365 == current.m365
-        && if mail {
-            tested.mail == current.mail
-        } else {
-            tested.calendar == current.calendar
+fn refresh_slots<T: Clone + PartialEq>(
+    base: &mut std::collections::BTreeMap<u8, T>,
+    draft: &mut std::collections::BTreeMap<u8, T>,
+    fresh: &std::collections::BTreeMap<u8, T>,
+) {
+    for (&slot, current) in fresh {
+        if base.get(&slot) == draft.get(&slot) {
+            base.insert(slot, current.clone());
+            draft.insert(slot, current.clone());
+        }
+    }
+    draft.retain(|slot, _| fresh.contains_key(slot));
+    base.retain(|slot, _| fresh.contains_key(slot));
+}
+
+fn apply_sign_in(c: &mut Config, kind: Kind, with: &config::M365Cfg) -> Result<(), String> {
+    let provider = match kind {
+        Kind::Mail(slot) => c.mail_for_mut(slot).map(|settings| &mut settings.provider),
+        Kind::Calendar(slot) => c
+            .calendar_for_mut(slot)
+            .map(|settings| &mut settings.provider),
+        _ => None,
+    }
+    .ok_or_else(|| tr("This pill no longer exists.").to_owned())?;
+    *provider = crate::m365::PROVIDER.into();
+    c.m365 = with.clone();
+    Ok(())
+}
+
+fn test_settings_match(tested: &Config, current: &Config, kind: Kind) -> bool {
+    kind.exists(current)
+        && tested.m365 == current.m365
+        && match kind {
+            Kind::Mail(slot) => tested.mail_for(slot) == current.mail_for(slot),
+            Kind::Calendar(slot) => tested.calendar_for(slot) == current.calendar_for(slot),
+            _ => false,
         }
 }
 
@@ -1870,10 +2105,12 @@ fn settings_for_save(base: &Config, draft: &Config, page: Page, all: bool) -> Co
         Page::Weather => selected.weather = draft.weather.clone(),
         Page::Calendar => {
             selected.calendar = draft.calendar.clone();
+            selected.calendar_slots = draft.calendar_slots.clone();
             selected.m365 = draft.m365.clone();
         }
         Page::Mail => {
             selected.mail = draft.mail.clone();
+            selected.mail_slots = draft.mail_slots.clone();
             selected.m365 = draft.m365.clone();
         }
         Page::Departures => {
@@ -1887,22 +2124,25 @@ fn settings_for_save(base: &Config, draft: &Config, page: Page, all: bool) -> Co
         if !kind.exists(&selected) {
             continue;
         }
-        let include = match page {
-            Page::Widgets => true,
-            Page::Weather => kind == Kind::Weather,
-            Page::Calendar => kind == Kind::Calendar,
-            Page::Mail => kind == Kind::Mail,
-            Page::NowPlaying => kind == Kind::NowPlaying,
-            Page::Departures => matches!(kind, Kind::Departures(_)),
-            Page::News => kind == Kind::News,
-            Page::Usage => matches!(kind, Kind::Usage(_)),
-            _ => false,
-        };
-        if include {
+        if page_includes_widget(page, kind) {
             kind.state_mut(&mut selected).double_click = kind.state(draft).double_click.clone();
         }
     }
     selected
+}
+
+fn page_includes_widget(page: Page, kind: Kind) -> bool {
+    match page {
+        Page::Widgets => true,
+        Page::Weather => kind == Kind::Weather,
+        Page::Calendar => matches!(kind, Kind::Calendar(_)),
+        Page::Mail => matches!(kind, Kind::Mail(_)),
+        Page::NowPlaying => kind == Kind::NowPlaying,
+        Page::Departures => matches!(kind, Kind::Departures(_)),
+        Page::News => kind == Kind::News,
+        Page::Usage => matches!(kind, Kind::Usage(_)),
+        _ => false,
+    }
 }
 
 /// Line numbers from the Lines box: comma separated, blanks skipped.
@@ -1921,9 +2161,6 @@ fn merge_settings(latest: &mut Config, base: &Config, draft: &Config) {
         ) {
             (Some(_), None) => {
                 latest.departure_slots.remove(&slot);
-            }
-            (None, Some(added)) => {
-                latest.departure_slots.insert(slot, added.clone());
             }
             (Some(before), Some(edited)) => {
                 if let Some(current) = latest.departure_slots.get_mut(&slot) {
@@ -1959,8 +2196,29 @@ fn merge_settings(latest: &mut Config, base: &Config, draft: &Config) {
     macro_rules! fields {($group:ident,$($field:ident),+)=>{$(if draft.$group.$field!=base.$group.$field{latest.$group.$field=draft.$group.$field.clone();})+}}
     fields!(weather, place, favorites, refresh_secs);
     fields!(m365, client_id, tenant, account);
-    fields!(
+    macro_rules! merge_source {
+        ($primary:ident, $slots:ident, $limit:expr, $($field:ident),+) => {
+            fields!($primary, $($field),+);
+            for slot in 1..$limit {
+                match (base.$slots.get(&slot), draft.$slots.get(&slot)) {
+                    (Some(_), None) => { latest.$slots.remove(&slot); }
+                    (Some(before), Some(edited)) => {
+                        if let Some(current) = latest.$slots.get_mut(&slot) {
+                            $(if before.settings.$field != edited.settings.$field {
+                                current.settings.$field = edited.settings.$field.clone();
+                            })+
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+    }
+    merge_source!(
         calendar,
+        calendar_slots,
+        config::CALENDAR_SLOTS,
+        name,
         provider,
         host,
         port,
@@ -1970,8 +2228,11 @@ fn merge_settings(latest: &mut Config, base: &Config, draft: &Config) {
         path,
         refresh_secs
     );
-    fields!(
+    merge_source!(
         mail,
+        mail_slots,
+        config::MAIL_SLOTS,
+        name,
         provider,
         host,
         port,
@@ -2017,6 +2278,8 @@ mod tests {
             new_feed: Default::default(),
             lines_text: String::new(),
             dep_slot: 0,
+            mail_slot: 0,
+            calendar_slot: 0,
             notice: None,
             test: None,
             test_configuration: None,
@@ -2027,6 +2290,43 @@ mod tests {
             close_prompt: false,
             last_refresh: std::time::Instant::now(),
             action_focus: None,
+        }
+    }
+
+    #[test]
+    fn removing_or_refreshing_away_a_slot_drops_its_pending_work() {
+        for refresh in [false, true] {
+            let mut dashboard = fixture();
+            let slot = dashboard.draft.add_mail_slot().unwrap();
+            let kind = Kind::Mail(slot);
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (sign_in_tx, rx) = mpsc::channel();
+            dashboard.sign_in = Some(SignIn {
+                kind,
+                with: Default::default(),
+                rx,
+                cancel: cancel.clone(),
+                prompt: None,
+                browser_url: None,
+            });
+            let (test_tx, test_rx) = mpsc::channel();
+            dashboard.test = Some(test_rx);
+            dashboard.test_configuration = Some((kind, dashboard.draft.clone()));
+
+            if refresh {
+                dashboard.cancel_missing_slot_work(&Config::default());
+            } else {
+                dashboard.remove_slot(kind);
+                assert_eq!(dashboard.draft.add_mail_slot(), Some(slot));
+            }
+            assert!(cancel.load(Ordering::SeqCst));
+            assert!(dashboard.sign_in.is_none());
+            assert!(dashboard.test.is_none());
+            assert!(dashboard.test_configuration.is_none());
+            assert!(sign_in_tx
+                .send(SignInEvent::Done(Err("late".into())))
+                .is_err());
+            assert!(test_tx.send(Ok("late".into())).is_err());
         }
     }
 
@@ -2295,7 +2595,7 @@ mod tests {
                                 "Double-click actions",
                                 "Choose what each widget does when double-clicked.",
                             );
-                            for kind in [Kind::Weather, Kind::Calendar, Kind::Mail] {
+                            for kind in [Kind::Weather, Kind::Calendar(0), Kind::Mail(0)] {
                                 style::group(ui, |ui| {
                                     ui.strong(kind.label());
                                     dashboard.action_settings(ui, kind);
@@ -2331,12 +2631,101 @@ mod tests {
         }
     }
     #[test]
+    fn source_slot_merge_and_sign_in_keep_the_original_target() {
+        let mut dashboard = fixture();
+        let slot = dashboard.base.add_mail_slot().unwrap();
+        dashboard.draft = dashboard.base.clone();
+        let kind = Kind::Mail(slot);
+        dashboard.draft.mail_for_mut(slot).unwrap().port = 1993;
+        let mut latest = dashboard.base.clone();
+        latest.mail_for_mut(slot).unwrap().username = "external edit".into();
+        kind.state_mut(&mut latest).x = 900;
+        merge_settings(&mut latest, &dashboard.base, &dashboard.draft);
+        assert_eq!(latest.mail_for(slot).unwrap().port, 1993);
+        assert_eq!(latest.mail_for(slot).unwrap().username, "external edit");
+        assert_eq!(kind.state(&latest).x, 900);
+        let tested = latest.clone();
+        dashboard.select_slot(Kind::Mail(0));
+        latest.mail.port += 1;
+        assert!(test_settings_match(&tested, &latest, kind));
+        let with = config::M365Cfg {
+            account: "test account".into(),
+            ..Default::default()
+        };
+        apply_sign_in(&mut latest, kind, &with).unwrap();
+        assert_eq!(latest.mail.provider, "imap");
+        assert_eq!(latest.mail_for(slot).unwrap().provider, "m365");
+        latest.mail_slots.remove(&slot);
+        assert!(!test_settings_match(&tested, &latest, kind));
+        assert!(apply_sign_in(&mut latest, kind, &with).is_err());
+        merge_settings(&mut latest, &dashboard.base, &dashboard.draft);
+        assert!(!kind.exists(&latest));
+
+        let mut base = dashboard.base.clone();
+        let other = base.add_mail_slot().unwrap();
+        let mut draft = base.clone();
+        draft.mail_slots.remove(&slot);
+        let mut latest = base.clone();
+        latest.mail_for_mut(other).unwrap().username = "other pill".into();
+        let selected = settings_for_save(&base, &draft, Page::Mail, false);
+        merge_settings(&mut latest, &base, &selected);
+        assert!(!kind.exists(&latest));
+        assert_eq!(latest.mail_for(other).unwrap().username, "other pill");
+        assert!(kind.exists(&settings_for_save(&draft, &base, Page::Mail, false)));
+        assert!(kind.exists(&settings_for_save(&base, &draft, Page::Widgets, false)));
+    }
+
+    #[test]
+    fn mail_and_calendar_pages_fit_with_four_slots() {
+        let mut dashboard = fixture();
+        for _ in 1..4 {
+            dashboard.draft.add_mail_slot().unwrap();
+            dashboard.draft.add_calendar_slot().unwrap();
+        }
+        dashboard.mail_slot = 3;
+        dashboard.calendar_slot = 3;
+        for language in [
+            crate::i18n::Language::English,
+            crate::i18n::Language::Norwegian,
+        ] {
+            crate::i18n::apply(language);
+            for mail in [true, false] {
+                let ctx = egui::Context::default();
+                style::configure(&ctx);
+                for width in [440.0, 820.0] {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 1400.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            egui::Frame::new().inner_margin(20).show(ui, |ui| {
+                                dashboard.connection(ui, mail);
+                                assert!(
+                                    ui.min_rect().right() <= width + 1.0,
+                                    "{language:?}, mail={mail}, width={width}, right={}",
+                                    ui.min_rect().right()
+                                );
+                            });
+                        },
+                    );
+                    output.textures_delta.clear();
+                }
+            }
+        }
+        crate::i18n::apply(crate::i18n::Language::English);
+    }
+
+    #[test]
     fn changed_connection_fields_invalidate_old_test_results() {
         let tested = Config::default();
         let mut current = tested.clone();
         current.mail.port += 1;
-        assert!(!test_settings_match(&tested, &current, true));
-        assert!(test_settings_match(&tested, &current, false));
+        assert!(!test_settings_match(&tested, &current, Kind::Mail(0)));
+        assert!(test_settings_match(&tested, &current, Kind::Calendar(0)));
     }
     #[test]
     fn saving_one_page_keeps_unrelated_unsaved_edits_pending() {

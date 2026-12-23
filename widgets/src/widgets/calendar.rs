@@ -13,8 +13,9 @@ use crate::widgets::{Update, Widget};
 pub struct CalendarWidget {
     refresh: crate::widgets::RefreshRequest,
     cfg: SharedConfig,
-    rx: Receiver<(Source, Update<Lines>)>,
-    source: Source,
+    slot: u8,
+    rx: Receiver<(Option<Source>, Update<Lines>)>,
+    source: Option<Source>,
     lines: Option<Lines>,
     /// Shown on the second line instead of "Next" while the server is failing
     /// or the widget is not set up.
@@ -24,7 +25,7 @@ pub struct CalendarWidget {
 #[derive(PartialEq)]
 enum Source {
     Microsoft365(M365Cfg),
-    Server(String, u16, bool, String, String),
+    Server(String, u16, bool, String, String, String),
 }
 
 fn source(cfg: &CalendarCfg, m365: &M365Cfg) -> Source {
@@ -36,26 +37,31 @@ fn source(cfg: &CalendarCfg, m365: &M365Cfg) -> Source {
             cfg.port,
             cfg.tls,
             cfg.username.clone(),
+            cfg.password.clone(),
             cfg.path.clone(),
         )
     }
 }
 
-fn current_source(cfg: &SharedConfig) -> Source {
+fn current_source(cfg: &SharedConfig, slot: u8) -> Option<Source> {
     let cfg = cfg.lock().unwrap();
-    source(&cfg.calendar, &cfg.m365)
+    cfg.calendar_for(slot)
+        .map(|settings| source(settings, &cfg.m365))
 }
 
-fn pick(c: &Config) -> ((CalendarCfg, M365Cfg), u64, bool) {
-    let configured = if crate::m365::is_m365(&c.calendar.provider) {
+fn pick_slot(c: &Config, slot: u8) -> ((CalendarCfg, M365Cfg), u64, bool) {
+    let mut settings = c.calendar_for(slot).cloned().unwrap_or_default();
+    settings.name.clear();
+    let exists = c.calendar_for(slot).is_some();
+    let configured = if crate::m365::is_m365(&settings.provider) {
         c.m365.signed_in()
     } else {
-        !c.calendar.username.is_empty()
+        !settings.username.is_empty()
     };
     (
-        (c.calendar.clone(), c.m365.clone()),
-        c.calendar.refresh_secs,
-        configured,
+        (settings.clone(), c.m365.clone()),
+        settings.refresh_secs,
+        exists && configured,
     )
 }
 
@@ -75,19 +81,20 @@ fn fetch((cfg, m365): &(CalendarCfg, M365Cfg)) -> Result<(Lines, String), String
 }
 
 impl CalendarWidget {
-    pub fn new(cfg: SharedConfig) -> Self {
+    pub fn new(cfg: SharedConfig, slot: u8) -> Self {
         let (tx, rx) = mpsc::channel();
         let refresh = crate::widgets::poll_with(
-            "calendar",
+            crate::app::Kind::Calendar(slot).key(),
             cfg.clone(),
-            move |(cfg, m365), update| tx.send((source(cfg, m365), update)).is_ok(),
-            pick,
+            move |(cfg, m365), update| tx.send((Some(source(cfg, m365)), update)).is_ok(),
+            move |c| pick_slot(c, slot),
             fetch,
         );
         Self {
             refresh,
-            source: current_source(&cfg),
+            source: current_source(&cfg, slot),
             cfg,
+            slot,
             rx,
             lines: None,
             notice: Some(tr("Loading…").into()),
@@ -183,7 +190,7 @@ impl Widget for CalendarWidget {
         .collect()
     }
     fn tick(&mut self) {
-        let source = current_source(&self.cfg);
+        let source = current_source(&self.cfg, self.slot);
         if source != self.source {
             self.source = source;
             self.lines = None;
@@ -202,7 +209,12 @@ impl Widget for CalendarWidget {
                 Update::Failed(reason) => self.notice = Some(reason),
                 Update::Unconfigured => {
                     self.lines = None;
-                    let m365 = crate::m365::is_m365(&self.cfg.lock().unwrap().calendar.provider);
+                    let m365 = self
+                        .cfg
+                        .lock()
+                        .unwrap()
+                        .calendar_for(self.slot)
+                        .is_some_and(|c| crate::m365::is_m365(&c.provider));
                     self.notice = Some(if m365 {
                         tr("Sign in to Microsoft 365 in the dashboard").into()
                     } else {
@@ -242,8 +254,9 @@ impl CalendarWidget {
     pub fn sample(cfg: SharedConfig) -> Self {
         Self {
             refresh: Default::default(),
-            source: current_source(&cfg),
+            source: current_source(&cfg, 0),
             cfg,
+            slot: 0,
             rx: mpsc::channel().1,
             lines: Some(Lines {
                 now: None,
@@ -273,22 +286,22 @@ mod tests {
             now: Some("old event".into()),
             next: None,
         };
-        tx.send((current_source(&cfg), Update::Data(data.clone())))
+        tx.send((current_source(&cfg, 0), Update::Data(data.clone())))
             .ok()
             .unwrap();
         widget.tick();
         assert!(widget.lines.is_some());
-        tx.send((current_source(&cfg), Update::Failed("offline".into())))
+        tx.send((current_source(&cfg, 0), Update::Failed("offline".into())))
             .ok()
             .unwrap();
         widget.tick();
         assert!(widget.lines.is_some());
 
-        tx.send((current_source(&cfg), Update::Data(data)))
+        tx.send((current_source(&cfg, 0), Update::Data(data)))
             .ok()
             .unwrap();
         cfg.lock().unwrap().m365.account = "second".into();
-        tx.send((current_source(&cfg), Update::Failed("offline".into())))
+        tx.send((current_source(&cfg, 0), Update::Failed("offline".into())))
             .ok()
             .unwrap();
         widget.tick();

@@ -68,9 +68,11 @@ impl M365Cfg {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CalendarCfg {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
     /// "caldav" or "m365"
     pub provider: String,
     pub host: String,
@@ -86,6 +88,7 @@ pub struct CalendarCfg {
 impl Default for CalendarCfg {
     fn default() -> Self {
         Self {
+            name: String::new(),
             provider: "caldav".into(),
             host: "127.0.0.1".into(),
             port: 8081,
@@ -98,9 +101,11 @@ impl Default for CalendarCfg {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MailCfg {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
     /// "imap" or "m365"
     pub provider: String,
     pub host: String,
@@ -113,9 +118,46 @@ pub struct MailCfg {
     pub rotate_secs: u64,
 }
 
+macro_rules! debug_account_cfg {
+    ($ty:ident, $($field:ident),+) => {
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($ty))
+                    $(.field(stringify!($field), &self.$field))+
+                    .field("password", &"[redacted]")
+                    .finish()
+            }
+        }
+    };
+}
+
+debug_account_cfg!(
+    CalendarCfg,
+    name,
+    provider,
+    host,
+    port,
+    tls,
+    username,
+    path,
+    refresh_secs
+);
+debug_account_cfg!(
+    MailCfg,
+    name,
+    provider,
+    host,
+    port,
+    security,
+    username,
+    refresh_secs,
+    rotate_secs
+);
+
 impl Default for MailCfg {
     fn default() -> Self {
         Self {
+            name: String::new(),
             provider: "imap".into(),
             host: "127.0.0.1".into(),
             port: 1143,
@@ -317,6 +359,10 @@ impl Default for WidgetState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(deserialize_with = "source_slots")]
+    pub calendar_slots: std::collections::BTreeMap<u8, SourceSlot<CalendarCfg>>,
+    #[serde(deserialize_with = "source_slots")]
+    pub mail_slots: std::collections::BTreeMap<u8, SourceSlot<MailCfg>>,
     pub departure_slots: std::collections::BTreeMap<u8, DepartureSlot>,
     /// Interface language; `System` follows Windows.
     pub language: crate::i18n::Language,
@@ -349,6 +395,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            mail_slots: Default::default(),
+            calendar_slots: Default::default(),
             departure_slots: Default::default(),
             language: Default::default(),
             magnetized: true,
@@ -400,13 +448,99 @@ impl Default for DepartureSlot {
         }
     }
 }
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceSlot<T> {
+    pub settings: T,
+    pub widget: WidgetState,
+}
+
+impl<T> std::fmt::Debug for SourceSlot<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceSlot")
+            .field("widget", &self.widget)
+            .finish_non_exhaustive()
+    }
+}
+
+fn source_slots<'de, D, T>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<u8, SourceSlot<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    let entries =
+        std::collections::BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    entries
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let slot = key.parse::<u8>().ok()?;
+            (1..MAIL_SLOTS).contains(&slot).then_some((slot, value))
+        })
+        .map(|(slot, value)| {
+            SourceSlot::deserialize(value)
+                .map(|entry| (slot, entry))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
 pub type SharedConfig = Arc<Mutex<Config>>;
 
 /// The usage refresh intervals the dashboard offers, in minutes; the first is
 /// the default.
 pub const USAGE_REFRESH_CHOICES: [u64; 4] = [5, 10, 15, 30];
 
+pub const MAIL_SLOTS: u8 = 4;
+
+pub const CALENDAR_SLOTS: u8 = 4;
+
 impl Config {
+    pub fn add_calendar_slot(&mut self) -> Option<u8> {
+        let slot = (1..CALENDAR_SLOTS).find(|s| !self.calendar_slots.contains_key(s))?;
+        self.calendar_slots.insert(slot, SourceSlot::default());
+        Some(slot)
+    }
+
+    pub fn calendar_for(&self, slot: u8) -> Option<&CalendarCfg> {
+        match slot {
+            0 => Some(&self.calendar),
+            1..CALENDAR_SLOTS => self.calendar_slots.get(&slot).map(|s| &s.settings),
+            _ => None,
+        }
+    }
+
+    pub fn calendar_for_mut(&mut self, slot: u8) -> Option<&mut CalendarCfg> {
+        match slot {
+            0 => Some(&mut self.calendar),
+            1..CALENDAR_SLOTS => self.calendar_slots.get_mut(&slot).map(|s| &mut s.settings),
+            _ => None,
+        }
+    }
+
+    pub fn add_mail_slot(&mut self) -> Option<u8> {
+        let slot = (1..MAIL_SLOTS).find(|s| !self.mail_slots.contains_key(s))?;
+        self.mail_slots.insert(slot, SourceSlot::default());
+        Some(slot)
+    }
+
+    pub fn mail_for(&self, slot: u8) -> Option<&MailCfg> {
+        match slot {
+            0 => Some(&self.mail),
+            1..MAIL_SLOTS => self.mail_slots.get(&slot).map(|s| &s.settings),
+            _ => None,
+        }
+    }
+
+    pub fn mail_for_mut(&mut self, slot: u8) -> Option<&mut MailCfg> {
+        match slot {
+            0 => Some(&mut self.mail),
+            1..MAIL_SLOTS => self.mail_slots.get_mut(&slot).map(|s| &mut s.settings),
+            _ => None,
+        }
+    }
+
     pub fn departures_for(&self, slot: u8) -> Option<&DeparturesCfg> {
         match slot {
             0 => Some(&self.departures),
@@ -426,7 +560,13 @@ impl Config {
     }
     pub fn add_departure_slot(&mut self) -> Option<u8> {
         let slot = (1..DEPARTURE_SLOTS).find(|s| !self.departure_slots.contains_key(s))?;
-        self.departure_slots.insert(slot, DepartureSlot::default());
+        self.departure_slots.insert(
+            slot,
+            DepartureSlot {
+                widget: WidgetState::default(),
+                ..Default::default()
+            },
+        );
         Some(slot)
     }
     pub fn remove_departure_slot(&mut self, slot: u8) {
@@ -578,6 +718,16 @@ pub fn try_update_checked(
     checked_update_at(shared, &path(), f)
 }
 
+pub fn save_sign_in(
+    shared: &SharedConfig,
+    completed: crate::m365::CompletedSignIn,
+    f: impl FnOnce(&mut Config) -> Result<(), String>,
+) -> Result<(), String> {
+    update_with_writer(shared, &path(), f, |write_settings| {
+        completed.save(write_settings)
+    })
+}
+
 fn try_update_at(
     shared: &SharedConfig,
     path: &Path,
@@ -594,6 +744,15 @@ fn checked_update_at(
     path: &Path,
     f: impl FnOnce(&mut Config) -> Result<(), String>,
 ) -> Result<(), String> {
+    update_with_writer(shared, path, f, |write_settings| write_settings())
+}
+
+fn update_with_writer(
+    shared: &SharedConfig,
+    path: &Path,
+    f: impl FnOnce(&mut Config) -> Result<(), String>,
+    writer: impl FnOnce(&dyn Fn() -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
     let _lock = disk_lock(path).map_err(|e| e.to_string())?;
     let mut current = shared.lock().unwrap();
     let mut candidate = match read(path) {
@@ -604,7 +763,7 @@ fn checked_update_at(
         }
     };
     f(&mut candidate)?;
-    write(path, &candidate).map_err(|e| format!("Cannot save widgets.json: {e}"))?;
+    writer(&|| write(path, &candidate).map_err(|e| format!("Cannot save widgets.json: {e}")))?;
     *current = candidate;
     Ok(())
 }
@@ -617,6 +776,69 @@ pub fn mtime() -> Option<std::time::SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_debug_redacts_passwords() {
+        let mail = MailCfg {
+            username: "mail user".into(),
+            password: "secret mail password".into(),
+            ..Default::default()
+        };
+        let calendar = CalendarCfg {
+            username: "calendar user".into(),
+            password: "secret calendar password".into(),
+            ..Default::default()
+        };
+        for (debug, username) in [
+            (format!("{mail:?}"), "mail user"),
+            (format!("{calendar:#?}"), "calendar user"),
+        ] {
+            assert!(debug.contains(username));
+            assert!(debug.contains("[redacted]"));
+            assert!(!debug.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn source_slots_preserve_legacy_settings_and_ignore_invalid_keys() {
+        let mut c: Config = serde_json::from_str(
+            r#"{
+            "mail": {"username": "legacy mail"},
+            "calendar": {"username": "legacy calendar"},
+            "mail_widget": {"x": 91, "visible": false},
+            "calendar_widget": {"x": 34}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(c.mail_for(0).unwrap().username, "legacy mail");
+        assert_eq!(c.calendar_for(0).unwrap().username, "legacy calendar");
+        assert_eq!(c.mail_widget.x, 91);
+        assert!(!c.mail_widget.visible);
+        assert_eq!(c.calendar_widget.x, 34);
+        assert!(c.mail_slots.is_empty() && c.calendar_slots.is_empty());
+        for slot in 1..4 {
+            assert_eq!(c.add_mail_slot(), Some(slot));
+            assert_eq!(c.add_calendar_slot(), Some(slot));
+        }
+        assert_eq!(c.add_mail_slot(), None);
+        assert_eq!(c.add_calendar_slot(), None);
+        assert!(c.mail_slots[&2].widget.enabled && c.calendar_slots[&2].widget.visible);
+        c.mail_slots.remove(&2);
+        c.calendar_slots.remove(&2);
+        assert_eq!(c.add_mail_slot(), Some(2));
+        assert_eq!(c.add_calendar_slot(), Some(2));
+        let malformed: Config = serde_json::from_str(
+            r#"{
+            "mail_slots": {"0": null, "4": null, "999": null, "-1": null},
+            "calendar_slots": {"255": null, "1": {}}
+        }"#,
+        )
+        .unwrap();
+        assert!(malformed.mail_slots.is_empty());
+        assert_eq!(malformed.calendar_slots.len(), 1);
+        assert!(malformed.mail_for(0).is_some());
+        assert!(malformed.calendar_for(0).is_some());
+    }
 
     #[test]
     fn old_config_is_slot_zero_unchanged() {
@@ -738,7 +960,9 @@ mod tests {
                 kind.state(&cfg).enabled,
                 matches!(
                     kind,
-                    crate::app::Kind::Weather | crate::app::Kind::Calendar | crate::app::Kind::Mail
+                    crate::app::Kind::Weather
+                        | crate::app::Kind::Calendar(0)
+                        | crate::app::Kind::Mail(0)
                 )
             );
         }

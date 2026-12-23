@@ -89,3 +89,14 @@ the server's answer. The same message goes to
   each time you sign in to it.
 - `… recurrence rules not understood` in the log: those events count once, at
   their first start, instead of repeating.
+
+## Several pills
+
+Choose **Add widget** on **Widgets**, or use **+** on the **Calendar** page.
+Up to four pills can coexist, each with its own source, name and position.
+Adding saves and enables the pill immediately. Use the numbered buttons to
+switch between pills. Removing an extra pill takes effect when you choose
+**Save changes**. Microsoft 365 pills share one sign-in.
+
+Use `--check=calendar-2` to check the second pill. The first pill still uses
+`--check=calendar`.

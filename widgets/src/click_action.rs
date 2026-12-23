@@ -225,7 +225,7 @@ mod tests {
     fn legacy_defaults_and_weather_url_follow_the_current_place() {
         let mut cfg = Config::default();
         let settings: Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(settings.action(Kind::Mail), Action::OpenUrl);
+        assert_eq!(settings.action(Kind::Mail(0)), Action::OpenUrl);
         assert_eq!(
             settings.action(Kind::Usage(
                 codezeno_usage_core::providers::ProviderId::Codex
@@ -252,10 +252,10 @@ mod tests {
             "ms-settings:",
         ] {
             s.url = text.into();
-            assert!(s.resolve(Kind::Mail, &cfg).is_err(), "{text}");
+            assert!(s.resolve(Kind::Mail(0), &cfg).is_err(), "{text}");
         }
         s.url = "https://example.com/a?x=1&y=2".into();
-        assert!(matches!(s.resolve(Kind::Mail, &cfg), Ok(Target::Url(_))));
+        assert!(matches!(s.resolve(Kind::Mail(0), &cfg), Ok(Target::Url(_))));
         s.action = Some(Action::LaunchApp);
         for text in [
             "cmd /c whoami",
@@ -265,11 +265,11 @@ mod tests {
             "C:\\apps\\app.exe\0",
         ] {
             s.app = text.into();
-            assert!(s.resolve(Kind::Mail, &cfg).is_err(), "{text}");
+            assert!(s.resolve(Kind::Mail(0), &cfg).is_err(), "{text}");
         }
         s.app = "C:\\Program Files\\Example & Co\\app.exe".into();
         assert_eq!(
-            s.resolve(Kind::Mail, &cfg).unwrap(),
+            s.resolve(Kind::Mail(0), &cfg).unwrap(),
             Target::App(PathBuf::from(&s.app))
         );
     }

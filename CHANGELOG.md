@@ -5,6 +5,10 @@ Notable changes to BetterTaskbar. Versions follow
 
 ## Unreleased
 
+- Add up to four Mail and four Calendar pills, each with its own source and
+  name. The dashboard's **Add widget** menu also adds Next Departure pills.
+  New pills appear immediately, and widget settings pages have an on/off switch.
+
 ### Added
 
 - Microsoft 365 for the Mail and Calendar widgets, through Microsoft Graph.

@@ -345,7 +345,7 @@ mod tests {
     #[test]
     fn placement_is_checked_only_when_every_enabled_widget_shares_it() {
         let mut c = crate::config::Config::default();
-        for kind in Kind::ALL {
+        for kind in crate::app::user_facing_kinds(&c).collect::<Vec<_>>() {
             kind.state_mut(&mut c).placement = Placement::Taskbar;
         }
         assert_eq!(common_placement(&c), Some(Placement::Taskbar));

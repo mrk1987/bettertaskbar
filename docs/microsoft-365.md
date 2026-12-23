@@ -59,7 +59,7 @@ browser sign-in instead.
 
 ## Settings
 
-Under `m365` in [widgets.json](configuration.md), shared by both widgets:
+Under `m365` in [widgets.json](configuration.md), shared by every Mail and Calendar pill:
 
 ```json
 "m365": {
@@ -119,3 +119,7 @@ Run `bettertaskbar-widgets.exe --check=mail | more` (or `--check=calendar`).
 | `AADSTS7000218` | Code sign-in without **Allow public client flows** (step 6). |
 | `AADSTS53003` | Blocked by a Conditional Access policy. Try the other sign-in method, or ask IT. |
 | `HTTP 403` | The app lacks `Mail.Read` or `Calendars.Read`, or consent for them. |
+
+Signing in changes the source of the pill where sign-in started. Set the
+source of any other pill to Microsoft 365 to reuse the same account. Other
+pills can keep their own IMAP or CalDAV sources.

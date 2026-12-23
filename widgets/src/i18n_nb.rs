@@ -2,6 +2,11 @@
 //! for the glossary. Generated once from a list; edit it here directly.
 
 pub static NB: &[(&str, &str)] = &[
+    ("Connect a Microsoft 365 account.", "Koble til en Microsoft 365-konto."),
+    ("Mail {n}", "E-post {n}"),
+    ("Calendar {n}", "Kalender {n}"),
+    ("Add widget", "Legg til widget"),
+    ("All pill slots are in use.", "Alle plassene er i bruk."),
     ("This pill no longer exists.", "Denne finnes ikke lenger."),
     ("Remove this pill", "Fjern denne"),
     ("Shown in the tray and dashboard; empty uses the stop name", "Vises i systemfeltet og kontrollpanelet; tomt felt bruker holdeplassnavnet"),

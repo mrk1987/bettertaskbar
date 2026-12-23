@@ -240,7 +240,10 @@ fn supervise(exe: &std::path::Path, cfg: config::SharedConfig) {
                     .arg(format!("--widget={}", kind.key()))
                     .spawn()
                     .inspect_err(|e| {
-                        log::line("hub", &format!("Cannot start {}: {e}", kind.label()))
+                        log::line(
+                            "hub",
+                            &format!("Cannot start {}: {e}", kind.display_name(&settings)),
+                        )
                     })
                     .ok();
             }
@@ -309,8 +312,15 @@ fn check(what: &str) -> i32 {
         app::Kind::Departures(slot) if k.key() == what => Some(slot),
         _ => None,
     });
+    let kind = app::Kind::ALL.into_iter().find(|kind| kind.key() == what);
+    if kind.is_some_and(|kind| !kind.exists(&cfg)) {
+        eprintln!("{what}: {}", crate::i18n::tr("This pill no longer exists."));
+        return 1;
+    }
     let outcome = match what {
-        "calendar" => caldav::fetch_from(&cfg.calendar, &cfg.m365).map(|f| {
+        _ if matches!(kind, Some(app::Kind::Calendar(_))) => {
+            let Some(app::Kind::Calendar(slot)) = kind else { unreachable!() };
+            caldav::fetch_from(cfg.calendar_for(slot).unwrap(), &cfg.m365).map(|f| {
             format!(
                 "{} calendars, {} events in the next 14 days, {} unreadable recurrence rules
 {}
@@ -321,8 +331,11 @@ fn check(what: &str) -> i32 {
                 f.lines.now.unwrap_or_else(|| "Now: nothing".into()),
                 f.lines.next.unwrap_or_else(|| "Next: nothing".into())
             )
-        }),
-        "mail" => widgets::mail::fetch_unread(&cfg.mail, &cfg.m365).map(|u| {
+        })
+        },
+        _ if matches!(kind, Some(app::Kind::Mail(_))) => {
+            let Some(app::Kind::Mail(slot)) = kind else { unreachable!() };
+            widgets::mail::fetch_unread(cfg.mail_for(slot).unwrap(), &cfg.m365).map(|u| {
             format!(
                 "{} unread
 {}",
@@ -332,7 +345,8 @@ fn check(what: &str) -> i32 {
 "
                 )
             )
-        }),
+        })
+        },
         "taskbar" => Ok(check_taskbar()),
         _ if departure.is_some() => {
             widgets::departures::fetch(cfg.departures_for(departure.unwrap()).unwrap()).map(|board| {

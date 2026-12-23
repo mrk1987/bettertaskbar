@@ -58,6 +58,16 @@ The settings for each widget are described on its own page:
 `departure_slots`) and [news](news.md) (`news`, `news_widget`). The last three are off until switched
 on.
 
+## Mail and Calendar pills
+
+The first pills retain the `mail`, `mail_widget`, `calendar` and
+`calendar_widget` fields. Extra pills are stored in `mail_slots` and
+`calendar_slots` under keys `"1"` through `"3"`. Each entry contains
+`settings` (the same fields as the first pill) and `widget` (its position,
+visibility, theme and double-click action). An optional `name` in each pill's
+settings overrides its display name. Removing an extra pill leaves other
+slot numbers unchanged. Slot key `"1"` corresponds to `mail-2` or `calendar-2`.
+
 ## Next Departure pills
 
 Pill 1 uses `departures` and `departures_widget` as before. `departures` has a
@@ -85,7 +95,7 @@ Pills 2-6 are objects in `departure_slots`, keyed `"1"` to `"5"`. Each holds a
 }
 ```
 
-New pills start disabled. Enable them under **Widgets** after saving. The
+New pills are saved and shown immediately. The
 example above sets `enabled` to `true` to start pill 2; `visible` alone only
 controls whether an enabled pill is shown.
 

@@ -378,14 +378,17 @@ pub fn diagnostics(settings: &config::Config) -> Result<String, String> {
             continue;
         }
         let hwnd = shell::find_by_title(kind.title())
-            .ok_or_else(|| format!("{} window not found", kind.label()))?;
+            .ok_or_else(|| format!("{} window not found", kind.display_name(settings)))?;
         let Some(rect) = shell::visible_rect(hwnd) else {
             hidden += 1;
             continue;
         };
         let bar = shell::bar_for(state.monitor.as_deref()).ok_or("Taskbar not found")?;
         if shell::parent_of(hwnd) != Some(bar.hwnd) {
-            return Err(format!("{} is not attached to the taskbar", kind.label()));
+            return Err(format!(
+                "{} is not attached to the taskbar",
+                kind.display_name(settings)
+            ));
         }
         let (_, reading) = layouts
             .iter()

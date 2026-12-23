@@ -62,7 +62,7 @@ Add up to five more on the **Next Departure** page, with the `+` in the row
 `1` `2` … `+` above the stop settings.
 
 - `1`…`6` switches the page to that pill.
-- `+` adds a pill and selects it. It is disabled at six.
+- `+` adds a pill and selects it. At six, adding shows an error.
 - **Remove this pill** removes the selected pill. Pill 1 cannot be removed,
   and a removed pill leaves the others where they are. The removal is saved
   with **Save changes**.
@@ -71,7 +71,7 @@ Each pill has its own stop, saved stops, lines, direction, refresh,
 road-traffic settings, position, double-click action, theme and name. The tray
 menu, the Widgets page and Theme Studio list the pills that exist.
 
-New pills start disabled. Save the page, then switch them on under **Widgets**.
+New pills are saved and shown immediately. Save changes to commit a removal.
 
 ## The traffic level
 

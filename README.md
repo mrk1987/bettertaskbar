@@ -33,6 +33,9 @@ probably earn a spot on yours too.
 | [News](docs/news.md) | Headlines in turn, with source and age, from built-in Norwegian, international and tech feeds or your own | Opens the headline on screen |
 | [Usage](docs/dashboard.md) | Session and weekly use of Claude Code, Codex, Antigravity, OpenCode Go, Cursor, Grok Build or GitHub Copilot | Reads the usage again |
 
+Use **Add widget** in the dashboard to add up to four Mail and four Calendar
+pills, with a separate source for each pill.
+
 Weather, Calendar and Mail are on from the start. Weather needs nothing set
 up. Calendar and Mail need an account: they were built for Proton through
 iOxide and Proton Mail Bridge, but any CalDAV or IMAP server works, and so

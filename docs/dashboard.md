@@ -26,15 +26,12 @@ unrelated changes made by another process. Failed writes are shown as errors.
 **Test connection** checks the entered settings without saving them. Mail uses
 read-only IMAP commands; calendar checks list upcoming events.
 
-On the **Next Departure** page, the row `1` `2` … `+` above the stop settings
-switches between pills and adds a pill. **Remove this pill** removes the
-selected extra pill. There can be up to six pills; pill 1 cannot be removed.
-Adding and removing are saved
-with **Save changes**, like other edits on the page. Each pill has its own
-stop, lines, direction, name and placement. See
-[Next Departure](departures.md#several-pills).
-
-New pills start disabled; save them, then enable them under **Widgets**.
+Use **Add widget** on **Widgets** to add Mail, Calendar or Next Departure.
+The new pill is saved and shown immediately and its settings page opens.
+The numbered row on each of those pages also switches between pills and adds
+one with **+**. Mail and Calendar support four pills each, Next Departure six.
+**Remove this pill** is available for extra pills. **Save changes** commits the
+removal and **Discard edits** restores the pill before it is saved.
 
 ## Double-click actions
 

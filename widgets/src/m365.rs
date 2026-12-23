@@ -162,9 +162,9 @@ pub fn start_sign_in(cfg: &M365Cfg) -> Result<(Prompt, Pending), String> {
     }
 }
 
-/// Wait for the user to enter the code, then store the refresh token.
-/// Returns the signed-in account's name. Stops early when `cancel` is set.
-pub fn finish_sign_in(pending: Pending, cancel: &AtomicBool) -> Result<String, String> {
+/// Wait for the user to enter the code and prepare a sign-in for the caller
+/// to save. Stops early when `cancel` is set.
+pub fn finish_sign_in(pending: Pending, cancel: &AtomicBool) -> Result<CompletedSignIn, String> {
     let mut interval = pending.interval;
     loop {
         let wake = Instant::now() + Duration::from_secs(interval);
@@ -220,9 +220,30 @@ pub fn finish_sign_in(pending: Pending, cancel: &AtomicBool) -> Result<String, S
     }
 }
 
-/// Store a successful sign-in's refresh token and return the account name.
-/// A sign-in cancelled while its last request was under way is not kept.
-fn keep_sign_in(cfg: &M365Cfg, reply: TokenReply, cancel: &AtomicBool) -> Result<String, String> {
+pub struct CompletedSignIn {
+    stored: Stored,
+    access: Cached,
+}
+
+impl CompletedSignIn {
+    pub fn account(&self) -> &str {
+        &self.stored.account
+    }
+
+    pub fn save(self, write_settings: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let mut cache = ACCESS.lock().unwrap();
+        store::save(&self.stored, write_settings)?;
+        *cache = Some(self.access);
+        Ok(())
+    }
+}
+
+/// Prepare the sign-in for the dashboard to save once the target is checked.
+fn keep_sign_in(
+    cfg: &M365Cfg,
+    reply: TokenReply,
+    cancel: &AtomicBool,
+) -> Result<CompletedSignIn, String> {
     let (Some(access), Some(refresh)) = (reply.access_token, reply.refresh_token) else {
         return Err(
             "Microsoft returned no refresh token; the app must allow offline_access".into(),
@@ -240,10 +261,10 @@ fn keep_sign_in(cfg: &M365Cfg, reply: TokenReply, cancel: &AtomicBool) -> Result
         account: account.clone(),
         ..cfg.clone()
     };
-    let mut cache = ACCESS.lock().unwrap();
-    store::save(&Stored::new(&signed_in, refresh))?;
-    *cache = Some(cached_access(&signed_in, access, reply.expires_in));
-    Ok(account)
+    Ok(CompletedSignIn {
+        stored: Stored::new(&signed_in, refresh),
+        access: cached_access(&signed_in, access, reply.expires_in),
+    })
 }
 
 /// A browser sign-in waiting for Microsoft to redirect back to this PC.
@@ -305,9 +326,12 @@ pub fn start_browser_sign_in(cfg: &M365Cfg) -> Result<BrowserSignIn, String> {
     })
 }
 
-/// Wait for the browser to come back with a code, redeem it and store the
-/// refresh token. Returns the account name.
-pub fn finish_browser_sign_in(s: BrowserSignIn, cancel: &AtomicBool) -> Result<String, String> {
+/// Wait for the browser to come back with a code and redeem it to prepare
+/// a sign-in for the caller to save.
+pub fn finish_browser_sign_in(
+    s: BrowserSignIn,
+    cancel: &AtomicBool,
+) -> Result<CompletedSignIn, String> {
     let deadline = Instant::now() + BROWSER_TIMEOUT;
     let code = loop {
         if cancel.load(Ordering::SeqCst) {
@@ -979,10 +1003,43 @@ mod store {
         crate::config::dir().join("m365-token.bin")
     }
 
-    pub fn save(stored: &Stored) -> Result<(), String> {
-        let path = path();
-        let _lock = lock(&path)?;
-        save_unlocked(&path, stored)
+    pub fn save(
+        stored: &Stored,
+        write_settings: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        save_with_settings(&path(), stored, write_settings)
+    }
+
+    fn save_with_settings(
+        path: &Path,
+        stored: &Stored,
+        write_settings: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        // Keep other token writers out until the settings write or rollback finishes.
+        let _lock = lock(path)?;
+        let previous = match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(format!(
+                    "cannot read the previous Microsoft 365 sign-in: {e}"
+                ))
+            }
+        };
+        save_unlocked(path, stored)?;
+        if let Err(error) = write_settings() {
+            let restored = match previous {
+                Some(bytes) => write_sealed(path, &bytes),
+                None => std::fs::remove_file(path).map_err(|e| e.to_string()),
+            };
+            return Err(match restored {
+                Ok(()) => error,
+                Err(restore) => format!(
+                    "{error}. Could not restore the previous Microsoft 365 sign-in: {restore}"
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn lock(path: &Path) -> Result<std::fs::File, String> {
@@ -1013,6 +1070,10 @@ mod store {
     fn save_unlocked(path: &Path, stored: &Stored) -> Result<(), String> {
         let json = serde_json::to_vec(stored).map_err(|e| e.to_string())?;
         let sealed = super::dpapi::protect(&json)?;
+        write_sealed(path, &sealed)
+    }
+
+    fn write_sealed(path: &Path, sealed: &[u8]) -> Result<(), String> {
         // Write aside and rename, so a reader in another process never sees
         // half a file. Each save has its own temporary file, also between
         // threads of one process.
@@ -1071,6 +1132,38 @@ mod store {
         Ok(super::dpapi::unprotect(&sealed)
             .ok()
             .and_then(|json| serde_json::from_slice(&json).ok()))
+    }
+
+    #[test]
+    fn failed_settings_write_restores_previous_token_bytes_or_absence() {
+        let dir = std::env::temp_dir().join(format!(
+            "BetterTaskbar-m365-rollback-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("token.bin");
+        let new = Stored::new(&super::M365Cfg::default(), "new".into());
+        for previous in [None, Some(b"previous sealed bytes".as_slice())] {
+            if let Some(bytes) = previous {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            let blocked_settings = dir.join("missing-parent").join("widgets.json");
+            let result = save_with_settings(&path, &new, || {
+                assert_eq!(load_at(&path).unwrap().as_ref(), Some(&new));
+                std::fs::write(&blocked_settings, "{}").map_err(|_| "settings write failed".into())
+            });
+            assert_eq!(result, Err("settings write failed".into()));
+            match previous {
+                Some(bytes) => assert_eq!(std::fs::read(&path).unwrap(), bytes),
+                None => assert_eq!(
+                    std::fs::read(&path).unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound
+                ),
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(dir.join("token.lock")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

@@ -70,8 +70,8 @@ const IDLE_REPAINT: Duration =
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Weather,
-    Calendar,
-    Mail,
+    Calendar(u8),
+    Mail(u8),
     NowPlaying,
     Departures(u8),
     News,
@@ -158,6 +158,8 @@ static DISABLED_USAGE: WidgetState = WidgetState {
 impl Kind {
     pub fn exists(self, c: &crate::config::Config) -> bool {
         match self {
+            Self::Mail(slot) => c.mail_for(slot).is_some(),
+            Self::Calendar(slot) => c.calendar_for(slot).is_some(),
             Self::Departures(slot) => c.departures_for(slot).is_some(),
             _ => true,
         }
@@ -178,13 +180,42 @@ impl Kind {
                 crate::i18n::trf("Next Departure {n}", &[("n", &(slot + 1).to_string())])
             };
         }
+        if let Self::Mail(slot) = self {
+            if let Some(settings) = c.mail_for(slot) {
+                if !settings.name.trim().is_empty() {
+                    return settings.name.clone();
+                }
+            }
+            if slot != 0 {
+                return crate::i18n::trf("Mail {n}", &[("n", &(u16::from(slot) + 1).to_string())]);
+            }
+        }
+        if let Self::Calendar(slot) = self {
+            if let Some(settings) = c.calendar_for(slot) {
+                if !settings.name.trim().is_empty() {
+                    return settings.name.clone();
+                }
+            }
+            if slot != 0 {
+                return crate::i18n::trf(
+                    "Calendar {n}",
+                    &[("n", &(u16::from(slot) + 1).to_string())],
+                );
+            }
+        }
         self.label().into()
     }
 
-    pub const ALL: [Kind; 18] = [
+    pub const ALL: [Kind; 24] = [
         Kind::Weather,
-        Kind::Calendar,
-        Kind::Mail,
+        Kind::Calendar(0),
+        Kind::Calendar(1),
+        Kind::Calendar(2),
+        Kind::Calendar(3),
+        Kind::Mail(0),
+        Kind::Mail(1),
+        Kind::Mail(2),
+        Kind::Mail(3),
         Kind::NowPlaying,
         Kind::Departures(0),
         Kind::Departures(1),
@@ -215,8 +246,10 @@ impl Kind {
     pub fn key(self) -> &'static str {
         match self {
             Self::Weather => "weather",
-            Self::Calendar => "calendar",
-            Self::Mail => "mail",
+            Self::Calendar(slot) => {
+                ["calendar", "calendar-2", "calendar-3", "calendar-4"][usize::from(slot)]
+            }
+            Self::Mail(slot) => ["mail", "mail-2", "mail-3", "mail-4"][usize::from(slot)],
             Self::NowPlaying => "now-playing",
             Self::Departures(slot) => [
                 "departures",
@@ -233,8 +266,8 @@ impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Weather => tr("Weather"),
-            Self::Calendar => tr("Calendar"),
-            Self::Mail => tr("Mail"),
+            Self::Calendar(_) => tr("Calendar"),
+            Self::Mail(_) => tr("Mail"),
             Self::NowPlaying => tr("Now Playing"),
             Self::Departures(_) => tr("Next Departure"),
             Self::News => tr("News"),
@@ -255,14 +288,22 @@ impl Kind {
                     },
                 )
             }
-            Self::Calendar if crate::m365::is_m365(&cfg.calendar.provider) => {
+            Self::Calendar(slot)
+                if cfg
+                    .calendar_for(slot)
+                    .is_some_and(|c| crate::m365::is_m365(&c.provider)) =>
+            {
                 "https://outlook.office.com/calendar/"
             }
-            Self::Mail if crate::m365::is_m365(&cfg.mail.provider) => {
+            Self::Mail(slot)
+                if cfg
+                    .mail_for(slot)
+                    .is_some_and(|c| crate::m365::is_m365(&c.provider)) =>
+            {
                 "https://outlook.office.com/mail/"
             }
-            Self::Calendar => "https://calendar.proton.me",
-            Self::Mail => "https://mail.proton.me",
+            Self::Calendar(_) => "https://calendar.proton.me",
+            Self::Mail(_) => "https://mail.proton.me",
             Self::NowPlaying => "https://open.spotify.com/",
             Self::Departures(_) => "https://entur.no/",
             Self::News => {
@@ -293,8 +334,18 @@ impl Kind {
     pub fn title(self) -> &'static str {
         match self {
             Kind::Weather => "BetterTaskbar Weather",
-            Kind::Calendar => "BetterTaskbar Calendar",
-            Kind::Mail => "BetterTaskbar Mail",
+            Kind::Calendar(slot) => [
+                "BetterTaskbar Calendar",
+                "BetterTaskbar Calendar 2",
+                "BetterTaskbar Calendar 3",
+                "BetterTaskbar Calendar 4",
+            ][usize::from(slot)],
+            Kind::Mail(slot) => [
+                "BetterTaskbar Mail",
+                "BetterTaskbar Mail 2",
+                "BetterTaskbar Mail 3",
+                "BetterTaskbar Mail 4",
+            ][usize::from(slot)],
             Kind::NowPlaying => "BetterTaskbar Now Playing",
             Kind::Departures(slot) => [
                 "BetterTaskbar Next Departure",
@@ -320,8 +371,16 @@ impl Kind {
     pub fn state(self, c: &crate::config::Config) -> &WidgetState {
         match self {
             Kind::Weather => &c.weather_widget,
-            Kind::Calendar => &c.calendar_widget,
-            Kind::Mail => &c.mail_widget,
+            Kind::Calendar(0) => &c.calendar_widget,
+            Kind::Calendar(slot) => c
+                .calendar_slots
+                .get(&slot)
+                .map_or(&DISABLED_USAGE, |s| &s.widget),
+            Kind::Mail(0) => &c.mail_widget,
+            Kind::Mail(slot) => c
+                .mail_slots
+                .get(&slot)
+                .map_or(&DISABLED_USAGE, |s| &s.widget),
             Kind::NowPlaying => &c.now_playing_widget,
             Kind::Departures(0) => &c.departures_widget,
             Kind::Departures(slot) => c
@@ -336,8 +395,16 @@ impl Kind {
     pub fn state_mut(self, c: &mut crate::config::Config) -> &mut WidgetState {
         match self {
             Kind::Weather => &mut c.weather_widget,
-            Kind::Calendar => &mut c.calendar_widget,
-            Kind::Mail => &mut c.mail_widget,
+            Kind::Calendar(0) => &mut c.calendar_widget,
+            Kind::Calendar(slot) => {
+                &mut c
+                    .calendar_slots
+                    .get_mut(&slot)
+                    .expect("existing pill")
+                    .widget
+            }
+            Kind::Mail(0) => &mut c.mail_widget,
+            Kind::Mail(slot) => &mut c.mail_slots.get_mut(&slot).expect("existing pill").widget,
             Kind::NowPlaying => &mut c.now_playing_widget,
             Kind::Departures(0) => &mut c.departures_widget,
             Kind::Departures(slot) => &mut c.departure_slots.entry(slot).or_default().widget,
@@ -442,8 +509,8 @@ impl WidgetApp {
     pub fn new(kind: Kind, cfg: SharedConfig) -> Self {
         let widget: Box<dyn Widget> = match kind {
             Kind::Weather => Box::new(WeatherWidget::new(cfg.clone())),
-            Kind::Calendar => Box::new(CalendarWidget::new(cfg.clone())),
-            Kind::Mail => Box::new(MailWidget::new(cfg.clone())),
+            Kind::Calendar(slot) => Box::new(CalendarWidget::new(cfg.clone(), slot)),
+            Kind::Mail(slot) => Box::new(MailWidget::new(cfg.clone(), slot)),
             Kind::NowPlaying => Box::new(crate::widgets::now_playing::NowPlayingWidget::new()),
             Kind::Departures(slot) => Box::new(crate::widgets::departures::DeparturesWidget::new(
                 slot,
@@ -489,21 +556,27 @@ impl WidgetApp {
     /// Default distance from the notification area, in logical pixels, for a
     /// pill that has never been placed: the three sit side by side with
     /// weather nearest the tray. Widths match each widget's `size()` hint.
-    fn default_tray_offset(&self) -> i32 {
+    fn default_tray_offset(kind: Kind) -> i32 {
         const GAP: i32 = 8;
         const WEATHER: i32 = 100;
-        match self.kind {
+        match kind {
             Kind::Weather => GAP,
-            Kind::Calendar => GAP + WEATHER + GAP,
-            Kind::Mail => GAP + WEATHER + GAP + 230 + GAP,
+            Kind::Calendar(0) => GAP + WEATHER + GAP,
+            Kind::Mail(0) => GAP + WEATHER + GAP + 230 + GAP,
             Kind::Usage(p) => GAP + WEATHER + GAP + 230 + GAP + 230 + GAP + (p as i32) * 176,
             // After every usage pill, so turning one on never lands on another.
-            Kind::NowPlaying | Kind::Departures(_) | Kind::News => {
+            Kind::NowPlaying
+            | Kind::Departures(_)
+            | Kind::News
+            | Kind::Mail(_)
+            | Kind::Calendar(_) => {
                 let after_usage = GAP + WEATHER + GAP + 230 + GAP + 230 + GAP + 7 * 176;
-                let slot = match self.kind {
+                let slot = match kind {
                     Kind::NowPlaying => 0,
                     Kind::Departures(0) => 1,
                     Kind::Departures(n) => 3 + i32::from(n),
+                    Kind::Mail(n) => 8 + i32::from(n),
+                    Kind::Calendar(n) => 11 + i32::from(n),
                     _ => 2,
                 };
                 after_usage + slot * (230 + GAP)
@@ -547,7 +620,7 @@ impl WidgetApp {
                 let offset = if shell::intersection(saved, bar.rect).is_some() {
                     (bar.tray_left - state.x - w).max(0)
                 } else {
-                    (self.default_tray_offset() as f32 * ppp).round() as i32
+                    (Self::default_tray_offset(self.kind) as f32 * ppp).round() as i32
                 };
                 self.with_state(|s| s.tray_offset = Some(offset));
                 offset
@@ -1237,7 +1310,10 @@ impl WidgetApp {
                 );
                 if let Some(theme) = custom {
                     let mut values = self.widget.values();
-                    values.insert("title".into(), self.kind.label().into());
+                    values.insert(
+                        "title".into(),
+                        self.kind.display_name(&self.cfg.lock().unwrap()),
+                    );
                     theme.paint(
                         ui,
                         egui::pos2(full.left() - inset as f32, full.top()),
@@ -1357,6 +1433,35 @@ mod tests {
     }
 
     #[test]
+    fn catalog_keys_titles_and_default_offsets_are_unique() {
+        use std::collections::BTreeSet;
+        assert_eq!(
+            Kind::ALL
+                .map(Kind::key)
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .len(),
+            Kind::ALL.len()
+        );
+        assert_eq!(
+            Kind::ALL
+                .map(Kind::title)
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .len(),
+            Kind::ALL.len()
+        );
+        assert_eq!(
+            Kind::ALL
+                .map(WidgetApp::default_tray_offset)
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .len(),
+            Kind::ALL.len()
+        );
+    }
+
+    #[test]
     fn only_existing_slots_are_listed() {
         let mut c = crate::config::Config::default();
         c.add_departure_slot();
@@ -1433,7 +1538,7 @@ mod tests {
         use windows::core::{w, PCWSTR};
         use windows::Win32::UI::WindowsAndMessaging::*;
         let cfg = crate::config::shared();
-        let mut app = WidgetApp::new_in_process(Kind::Mail, cfg.clone());
+        let mut app = WidgetApp::new_in_process(Kind::Mail(0), cfg.clone());
         unsafe {
             let create = || {
                 CreateWindowExW(
@@ -1469,9 +1574,9 @@ mod tests {
             };
             assert!(shell::place_preview(pill, Some(host), 200, 100));
             app.drag = Some(start(Some(bar.clone())));
-            DRAGGING[Kind::Mail.index()].store(true, std::sync::atomic::Ordering::SeqCst);
+            DRAGGING[Kind::Mail(0).index()].store(true, std::sync::atomic::Ordering::SeqCst);
             // The physical button may already be up; the drop is still pending.
-            crate::magnet::arrange(&cfg, &[(Kind::Mail, pill)]);
+            crate::magnet::arrange(&cfg, &[(Kind::Mail(0), pill)]);
             assert!(!crate::config::dir().join("dock-status.json").exists());
             app.finish_drag(pill);
             assert_eq!(shell::parent_of(pill), Some(host));

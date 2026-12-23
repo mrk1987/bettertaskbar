@@ -15,8 +15,9 @@ use crate::widgets::{Update, Widget};
 pub struct MailWidget {
     refresh: crate::widgets::RefreshRequest,
     cfg: SharedConfig,
-    rx: Receiver<(Source, Update<Unread>)>,
-    source: Source,
+    slot: u8,
+    rx: Receiver<(Option<Source>, Update<Unread>)>,
+    source: Option<Source>,
     unread: Option<Unread>,
     notice: Option<String>,
     index: usize,
@@ -28,7 +29,7 @@ pub struct MailWidget {
 #[derive(PartialEq)]
 enum Source {
     Microsoft365(M365Cfg),
-    Server(String, u16, String, String),
+    Server(String, u16, String, String, String),
 }
 
 fn source(cfg: &MailCfg, m365: &M365Cfg) -> Source {
@@ -40,25 +41,34 @@ fn source(cfg: &MailCfg, m365: &M365Cfg) -> Source {
             cfg.port,
             cfg.security.clone(),
             cfg.username.clone(),
+            cfg.password.clone(),
         )
     }
 }
 
-fn current_source(cfg: &SharedConfig) -> Source {
+fn current_source(cfg: &SharedConfig, slot: u8) -> Option<Source> {
     let cfg = cfg.lock().unwrap();
-    source(&cfg.mail, &cfg.m365)
+    cfg.mail_for(slot)
+        .map(|settings| source(settings, &cfg.m365))
 }
 
-fn pick(c: &Config) -> ((MailCfg, M365Cfg), u64, bool) {
-    // rotate_secs only affects drawing; changing it must not trigger a fetch.
-    let mut settings = c.mail.clone();
+fn pick_slot(c: &Config, slot: u8) -> ((MailCfg, M365Cfg), u64, bool) {
+    let mut settings = c.mail_for(slot).cloned().unwrap_or_default();
+    let exists = c.mail_for(slot).is_some();
+    // The display name and rotation interval only affect drawing.
+    let refresh_secs = settings.refresh_secs;
     settings.rotate_secs = 0;
-    let configured = if crate::m365::is_m365(&c.mail.provider) {
+    settings.name.clear();
+    let configured = if crate::m365::is_m365(&settings.provider) {
         c.m365.signed_in()
     } else {
-        !c.mail.username.is_empty()
+        !settings.username.is_empty()
     };
-    ((settings, c.m365.clone()), c.mail.refresh_secs, configured)
+    (
+        (settings, c.m365.clone()),
+        refresh_secs,
+        exists && configured,
+    )
 }
 
 /// Unread mail from whichever source Mail is set to: IMAP or Microsoft 365.
@@ -77,19 +87,20 @@ fn fetch((cfg, m365): &(MailCfg, M365Cfg)) -> Result<(Unread, String), String> {
 }
 
 impl MailWidget {
-    pub fn new(cfg: SharedConfig) -> Self {
+    pub fn new(cfg: SharedConfig, slot: u8) -> Self {
         let (tx, rx) = mpsc::channel();
         let refresh = crate::widgets::poll_with(
-            "mail",
+            crate::app::Kind::Mail(slot).key(),
             cfg.clone(),
-            move |(cfg, m365), update| tx.send((source(cfg, m365), update)).is_ok(),
-            pick,
+            move |(cfg, m365), update| tx.send((Some(source(cfg, m365)), update)).is_ok(),
+            move |c| pick_slot(c, slot),
             fetch,
         );
         Self {
             refresh,
-            source: current_source(&cfg),
+            source: current_source(&cfg, slot),
             cfg,
+            slot,
             rx,
             unread: None,
             notice: Some(tr("Loading…").into()),
@@ -134,7 +145,7 @@ impl Widget for MailWidget {
         .collect()
     }
     fn tick(&mut self) {
-        let source = current_source(&self.cfg);
+        let source = current_source(&self.cfg, self.slot);
         if source != self.source {
             self.source = source;
             self.unread = None;
@@ -157,7 +168,12 @@ impl Widget for MailWidget {
                 Update::Failed(reason) => self.notice = Some(reason),
                 Update::Unconfigured => {
                     self.unread = None;
-                    let m365 = crate::m365::is_m365(&self.cfg.lock().unwrap().mail.provider);
+                    let m365 = self
+                        .cfg
+                        .lock()
+                        .unwrap()
+                        .mail_for(self.slot)
+                        .is_some_and(|c| crate::m365::is_m365(&c.provider));
                     self.notice = Some(if m365 {
                         tr("Sign in to Microsoft 365 in the dashboard").into()
                     } else {
@@ -166,7 +182,12 @@ impl Widget for MailWidget {
                 }
             }
         }
-        let rotate = self.cfg.lock().unwrap().mail.rotate_secs.max(1);
+        let rotate = self
+            .cfg
+            .lock()
+            .unwrap()
+            .mail_for(self.slot)
+            .map_or(1, |c| c.rotate_secs.max(1));
         let subjects = self.unread.as_ref().map(|u| u.subjects.len()).unwrap_or(0);
         // A subject too long for the pill scrolls past once before the next.
         if subjects > 0 && self.shown && self.last_rotate.elapsed() >= Duration::from_secs(rotate) {
@@ -205,8 +226,9 @@ impl MailWidget {
     pub fn sample(cfg: SharedConfig) -> Self {
         Self {
             refresh: Default::default(),
-            source: current_source(&cfg),
+            source: current_source(&cfg, 0),
             cfg,
+            slot: 0,
             rx: mpsc::channel().1,
             unread: Some(Unread {
                 count: 0,
@@ -225,6 +247,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn poll_and_default_url_follow_each_mail_slot() {
+        use crate::app::Kind;
+        let mut cfg = Config::default();
+        cfg.mail.username = "proton".into();
+        let slot = cfg.add_mail_slot().unwrap();
+        cfg.mail_for_mut(slot).unwrap().provider = "m365".into();
+        cfg.m365.client_id = "client".into();
+        cfg.m365.account = "work".into();
+        let (primary, _, configured) = pick_slot(&cfg, 0);
+        assert!(configured);
+        assert_eq!(primary.0.username, "proton");
+        let (work, _, configured) = pick_slot(&cfg, slot);
+        assert!(configured);
+        assert_eq!(work.0.provider, "m365");
+        assert_eq!(Kind::Mail(0).default_url(&cfg), "https://mail.proton.me");
+        assert_eq!(
+            Kind::Mail(slot).default_url(&cfg),
+            "https://outlook.office.com/mail/"
+        );
+        cfg.mail_for_mut(slot).unwrap().name = "Work".into();
+        assert!(pick_slot(&cfg, slot).0 == work);
+        cfg.mail_slots.remove(&slot);
+        assert!(!pick_slot(&cfg, slot).2);
+    }
+
+    #[test]
     fn source_change_discards_old_mail_updates() {
         let cfg = SharedConfig::default();
         {
@@ -239,22 +287,22 @@ mod tests {
             count: 1,
             subjects: vec!["old subject".into()],
         };
-        tx.send((current_source(&cfg), Update::Data(data.clone())))
+        tx.send((current_source(&cfg, 0), Update::Data(data.clone())))
             .ok()
             .unwrap();
         widget.tick();
         assert!(widget.unread.is_some());
-        tx.send((current_source(&cfg), Update::Failed("offline".into())))
+        tx.send((current_source(&cfg, 0), Update::Failed("offline".into())))
             .ok()
             .unwrap();
         widget.tick();
         assert!(widget.unread.is_some());
 
-        tx.send((current_source(&cfg), Update::Data(data)))
+        tx.send((current_source(&cfg, 0), Update::Data(data)))
             .ok()
             .unwrap();
         cfg.lock().unwrap().m365.account = "second".into();
-        tx.send((current_source(&cfg), Update::Failed("offline".into())))
+        tx.send((current_source(&cfg, 0), Update::Failed("offline".into())))
             .ok()
             .unwrap();
         widget.tick();

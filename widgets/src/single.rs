@@ -536,7 +536,10 @@ fn supervise(cfg: &SharedConfig, pills: &mut Vec<Pill>, thread: u32) {
         match pills.iter().position(|p| p.kind == kind) {
             None if enabled => match Pill::new(kind, cfg.clone(), thread) {
                 Some(pill) => pills.push(pill),
-                None => crate::log::line("hub", &format!("Cannot create {}", kind.label())),
+                None => crate::log::line(
+                    "hub",
+                    &format!("Cannot create {}", kind.display_name(&settings)),
+                ),
             },
             Some(i) if !enabled => {
                 pills.remove(i);
@@ -708,13 +711,13 @@ mod tests {
         let pills: Vec<(Kind, Box<dyn Widget>)> = vec![
             (Kind::Weather, Box::new(WeatherWidget::sample())),
             (
-                Kind::Calendar,
+                Kind::Calendar(0),
                 Box::new(crate::widgets::calendar::CalendarWidget::sample(
                     cfg.clone(),
                 )),
             ),
             (
-                Kind::Mail,
+                Kind::Mail(0),
                 Box::new(crate::widgets::mail::MailWidget::sample(cfg.clone())),
             ),
             (Kind::Departures(0), Box::new(DeparturesWidget::sample())),
@@ -813,8 +816,8 @@ mod tests {
                 None,
             )
             .unwrap();
-            let first = create_window(Kind::Mail).unwrap();
-            let second = create_window(Kind::Calendar).unwrap();
+            let first = create_window(Kind::Mail(0)).unwrap();
+            let second = create_window(Kind::Calendar(0)).unwrap();
             let mut surface = Surface::new(160, 48).unwrap();
             let mut canvas = Canvas::new(160, 48);
             canvas.pixels.fill([100, 50, 25, 128]);

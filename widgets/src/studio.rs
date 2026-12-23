@@ -531,7 +531,7 @@ mod tests {
         let before = studio.draft.clone();
         studio.draft.elements[1].x = 50.0;
         studio.remember(before);
-        studio.select(Kind::Mail, &cfg);
+        studio.select(Kind::Mail(0), &cfg);
         assert_eq!(studio.kind, Kind::Weather);
         assert_eq!(studio.draft.elements[1].x, 50.0);
         studio.undo();
@@ -540,17 +540,17 @@ mod tests {
         assert!(studio.dirty());
         assert_eq!(studio.draft.elements[1].x, 50.0);
         studio.discard();
-        studio.select(Kind::Mail, &cfg);
-        assert_eq!(studio.kind, Kind::Mail);
+        studio.select(Kind::Mail(0), &cfg);
+        assert_eq!(studio.kind, Kind::Mail(0));
         assert!(!studio.dirty());
     }
     #[test]
     fn every_widget_loads_its_own_theme_without_changing_others() {
         let mut cfg = Config::default();
-        let mut theme = Theme::starter(Kind::Mail);
+        let mut theme = Theme::starter(Kind::Mail(0));
         theme.width = 300.0;
-        Kind::Mail.state_mut(&mut cfg).theme = Some(theme.clone());
-        assert_eq!(Studio::new(Kind::Mail, &cfg).draft, theme);
+        Kind::Mail(0).state_mut(&mut cfg).theme = Some(theme.clone());
+        assert_eq!(Studio::new(Kind::Mail(0), &cfg).draft, theme);
         assert_eq!(
             Studio::new(Kind::Weather, &cfg).draft,
             Theme::starter(Kind::Weather)

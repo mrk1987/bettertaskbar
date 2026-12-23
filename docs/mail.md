@@ -71,3 +71,14 @@ count and subjects, or what failed. The same message goes to
 - `login failed: NO …`: wrong username or password. The Bridge makes a new
   mailbox password when the account is re-added.
 - `server refused STARTTLS`: set `security` to match the server.
+
+## Several pills
+
+Choose **Add widget** on **Widgets**, or use **+** on the **Mail** page.
+Up to four pills can coexist, each with its own source, name and position.
+Adding saves and enables the pill immediately. Use the numbered buttons to
+switch between pills. Removing an extra pill takes effect when you choose
+**Save changes**. Microsoft 365 pills share one sign-in.
+
+Use `--check=mail-2` to check the second pill. The first pill still uses
+`--check=mail`.
