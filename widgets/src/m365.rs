@@ -1074,7 +1074,7 @@ mod tests {
             "organizations",
             "common",
             "contoso.onmicrosoft.com",
-            "jpc.no",
+            "example.com",
         ] {
             assert!(valid_tenant(good), "{good}");
         }
@@ -1188,9 +1188,9 @@ mod tests {
         };
         assert_eq!(
             account_from_id_token(&token(
-                json!({"name": "Kari", "preferred_username": "kari@jpc.no"})
+                json!({"name": "Kari", "preferred_username": "kari@example.com"})
             )),
-            Some("kari@jpc.no".into())
+            Some("kari@example.com".into())
         );
         assert_eq!(
             account_from_id_token(&token(json!({"name": "Kari"}))),
@@ -1228,17 +1228,17 @@ mod tests {
         let cfg = M365Cfg {
             client_id: "0B1E6F2A-4C3D-4E5F-8A9B-0C1D2E3F4A5B".into(),
             tenant: "Organizations".into(),
-            account: "a@jpc.no".into(),
+            account: "a@example.com".into(),
         };
         let stored = Stored::new(&cfg, "r".into());
         assert!(stored.matches(&cfg));
         for other in [
             M365Cfg {
-                tenant: "jpc.no".into(),
+                tenant: "example.com".into(),
                 ..cfg.clone()
             },
             M365Cfg {
-                account: "b@jpc.no".into(),
+                account: "b@example.com".into(),
                 ..cfg.clone()
             },
             M365Cfg {
@@ -1253,7 +1253,7 @@ mod tests {
         assert_ne!(
             ACCESS.lock().unwrap().as_ref().unwrap().key,
             key(&M365Cfg {
-                account: "b@jpc.no".into(),
+                account: "b@example.com".into(),
                 ..cfg.clone()
             })
         );
