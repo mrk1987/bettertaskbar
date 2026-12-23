@@ -39,8 +39,9 @@ impl Default for WeatherCfg {
     }
 }
 
-/// Microsoft 365 sign-in, shared by Mail and Calendar. The refresh token is
-/// not here: it is kept DPAPI-encrypted next to this file (see `m365.rs`).
+/// One Microsoft 365 account. Any Mail or Calendar pill can use it. The
+/// refresh token is not here: it is kept DPAPI-encrypted next to this file
+/// (see `m365.rs`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct M365Cfg {
@@ -75,6 +76,9 @@ pub struct CalendarCfg {
     pub name: String,
     /// "caldav" or "m365"
     pub provider: String,
+    /// Which Microsoft 365 account to read; 0 is the first.
+    #[serde(skip_serializing_if = "is_first")]
+    pub m365_account: u8,
     pub host: String,
     pub port: u16,
     pub tls: bool,
@@ -90,6 +94,7 @@ impl Default for CalendarCfg {
         Self {
             name: String::new(),
             provider: "caldav".into(),
+            m365_account: 0,
             host: "127.0.0.1".into(),
             port: 8081,
             tls: false,
@@ -108,6 +113,9 @@ pub struct MailCfg {
     pub name: String,
     /// "imap" or "m365"
     pub provider: String,
+    /// Which Microsoft 365 account to read; 0 is the first.
+    #[serde(skip_serializing_if = "is_first")]
+    pub m365_account: u8,
     pub host: String,
     pub port: u16,
     /// "starttls" | "tls" | "plain"
@@ -116,6 +124,10 @@ pub struct MailCfg {
     pub password: String,
     pub refresh_secs: u64,
     pub rotate_secs: u64,
+}
+
+fn is_first(account: &u8) -> bool {
+    *account == 0
 }
 
 macro_rules! debug_account_cfg {
@@ -135,6 +147,7 @@ debug_account_cfg!(
     CalendarCfg,
     name,
     provider,
+    m365_account,
     host,
     port,
     tls,
@@ -146,6 +159,7 @@ debug_account_cfg!(
     MailCfg,
     name,
     provider,
+    m365_account,
     host,
     port,
     security,
@@ -159,6 +173,7 @@ impl Default for MailCfg {
         Self {
             name: String::new(),
             provider: "imap".into(),
+            m365_account: 0,
             host: "127.0.0.1".into(),
             port: 1143,
             security: "starttls".into(),
@@ -382,6 +397,12 @@ pub struct Config {
     pub calendar: CalendarCfg,
     pub mail: MailCfg,
     pub m365: M365Cfg,
+    /// The Microsoft 365 accounts after the first, by number.
+    #[serde(
+        deserialize_with = "m365_accounts",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub m365_accounts: std::collections::BTreeMap<u8, M365Cfg>,
     pub weather_widget: WidgetState,
     pub calendar_widget: WidgetState,
     pub mail_widget: WidgetState,
@@ -419,6 +440,7 @@ impl Default for Config {
             calendar: CalendarCfg::default(),
             mail: MailCfg::default(),
             m365: M365Cfg::default(),
+            m365_accounts: Default::default(),
             weather_widget: WidgetState::default(),
             calendar_widget: WidgetState::default(),
             mail_widget: WidgetState::default(),
@@ -468,7 +490,26 @@ fn source_slots<'de, D, T>(
 ) -> Result<std::collections::BTreeMap<u8, SourceSlot<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Default + Deserialize<'de>,
+    T: Default + serde::de::DeserializeOwned,
+{
+    numbered(deserializer, MAIL_SLOTS)
+}
+
+fn m365_accounts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<u8, M365Cfg>, D::Error> {
+    numbered(deserializer, M365_ACCOUNTS)
+}
+
+/// Entries numbered 1 up to `limit`; any other key is ignored, so a typo in
+/// a hand-edited file does not make the rest of it unreadable.
+fn numbered<'de, D, T>(
+    deserializer: D,
+    limit: u8,
+) -> Result<std::collections::BTreeMap<u8, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
 {
     let entries =
         std::collections::BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
@@ -476,10 +517,10 @@ where
         .into_iter()
         .filter_map(|(key, value)| {
             let slot = key.parse::<u8>().ok()?;
-            (1..MAIL_SLOTS).contains(&slot).then_some((slot, value))
+            (1..limit).contains(&slot).then_some((slot, value))
         })
         .map(|(slot, value)| {
-            SourceSlot::deserialize(value)
+            T::deserialize(value)
                 .map(|entry| (slot, entry))
                 .map_err(serde::de::Error::custom)
         })
@@ -496,7 +537,83 @@ pub const MAIL_SLOTS: u8 = 4;
 
 pub const CALENDAR_SLOTS: u8 = 4;
 
+/// Room for one account per Mail and Calendar pill, and then some that no
+/// pill uses at the moment.
+pub const M365_ACCOUNTS: u8 = 16;
+
 impl Config {
+    pub fn m365_for(&self, id: u8) -> Option<&M365Cfg> {
+        match id {
+            0 => Some(&self.m365),
+            _ => self.m365_accounts.get(&id),
+        }
+    }
+
+    pub fn m365_for_mut(&mut self, id: u8) -> Option<&mut M365Cfg> {
+        match id {
+            0 => Some(&mut self.m365),
+            _ => self.m365_accounts.get_mut(&id),
+        }
+    }
+
+    /// Account `id` as `m365.rs` takes it. A number that is not in the
+    /// settings gives a signed-out account, never somebody else's.
+    pub fn m365_account(&self, id: u8) -> crate::m365::Account {
+        crate::m365::Account {
+            id,
+            cfg: self.m365_for(id).cloned().unwrap_or_default(),
+        }
+    }
+
+    pub fn set_m365(&mut self, id: u8, cfg: M365Cfg) {
+        match id {
+            0 => self.m365 = cfg,
+            1..M365_ACCOUNTS => {
+                self.m365_accounts.insert(id, cfg);
+            }
+            _ => {}
+        }
+    }
+
+    /// Room for another account, with the app registration of `like` filled
+    /// in: a second mailbox in the same organisation uses the same one. A
+    /// number a pill in `saved` still points to is not free, or that pill
+    /// would show the new account until its own change is saved.
+    pub fn add_m365_account(&mut self, like: u8, saved: &Config) -> Option<u8> {
+        let free =
+            |c: &Config, id| !c.uses_m365(id) && !c.m365_for(id).is_some_and(M365Cfg::signed_in);
+        let id = (1..M365_ACCOUNTS).find(|&id| free(self, id) && free(saved, id))?;
+        let cfg = M365Cfg {
+            account: String::new(),
+            ..self.m365_account(like).cfg
+        };
+        self.m365_accounts.insert(id, cfg);
+        Some(id)
+    }
+
+    /// Whether a Mail or Calendar pill reads Microsoft 365 account `id`.
+    pub fn uses_m365(&self, id: u8) -> bool {
+        let mail = (0..MAIL_SLOTS).filter_map(|slot| self.mail_for(slot));
+        let calendar = (0..CALENDAR_SLOTS).filter_map(|slot| self.calendar_for(slot));
+        mail.map(|c| (&c.provider, c.m365_account))
+            .chain(calendar.map(|c| (&c.provider, c.m365_account)))
+            .any(|(provider, account)| account == id && crate::m365::is_m365(provider))
+    }
+
+    /// Drop the extra accounts nobody is signed in to and no pill uses. A
+    /// signed-in account stays, so it can be chosen again or signed out.
+    pub fn prune_m365(&mut self) {
+        let unused: Vec<u8> = self
+            .m365_accounts
+            .iter()
+            .filter(|(id, cfg)| !cfg.signed_in() && !self.uses_m365(**id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in unused {
+            self.m365_accounts.remove(&id);
+        }
+    }
+
     pub fn add_calendar_slot(&mut self) -> Option<u8> {
         let slot = (1..CALENDAR_SLOTS).find(|s| !self.calendar_slots.contains_key(s))?;
         self.calendar_slots.insert(slot, SourceSlot::default());
@@ -721,10 +838,11 @@ pub fn try_update_checked(
 pub fn save_sign_in(
     shared: &SharedConfig,
     completed: crate::m365::CompletedSignIn,
+    id: u8,
     f: impl FnOnce(&mut Config) -> Result<(), String>,
 ) -> Result<(), String> {
     update_with_writer(shared, &path(), f, |write_settings| {
-        completed.save(write_settings)
+        completed.save(id, write_settings)
     })
 }
 
@@ -838,6 +956,32 @@ mod tests {
         assert_eq!(malformed.calendar_slots.len(), 1);
         assert!(malformed.mail_for(0).is_some());
         assert!(malformed.calendar_for(0).is_some());
+    }
+
+    #[test]
+    fn microsoft_accounts_keep_the_first_and_ignore_invalid_numbers() {
+        let c: Config = serde_json::from_str(
+            r#"{
+            "m365": {"client_id": "app", "account": "first@example.com"},
+            "mail": {"provider": "m365"},
+            "calendar": {"provider": "m365", "m365_account": 2},
+            "m365_accounts": {
+                "0": null, "16": null, "x": null,
+                "2": {"client_id": "app", "account": "second@example.com"}
+            }
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(c.m365_accounts.len(), 1);
+        let account = |id| c.m365_account(id).cfg.account;
+        assert_eq!(account(c.mail.m365_account), "first@example.com");
+        assert_eq!(account(c.calendar.m365_account), "second@example.com");
+        assert_eq!(account(7), "", "an unknown number is signed out");
+        assert!(c.uses_m365(0) && c.uses_m365(2) && !c.uses_m365(1));
+
+        // One account is written the way it always was.
+        let plain = serde_json::to_string(&Config::default()).unwrap();
+        assert!(!plain.contains("m365_account"));
     }
 
     #[test]

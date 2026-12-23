@@ -6,8 +6,9 @@ use std::sync::mpsc::{self, Receiver};
 use eframe::egui;
 
 use crate::caldav::Lines;
-use crate::config::{CalendarCfg, Config, M365Cfg, SharedConfig};
+use crate::config::{CalendarCfg, Config, SharedConfig};
 use crate::icons::IconCache;
+use crate::m365::Account;
 use crate::widgets::{Update, Widget};
 
 pub struct CalendarWidget {
@@ -24,11 +25,11 @@ pub struct CalendarWidget {
 
 #[derive(PartialEq)]
 enum Source {
-    Microsoft365(M365Cfg),
+    Microsoft365(Account),
     Server(String, u16, bool, String, String, String),
 }
 
-fn source(cfg: &CalendarCfg, m365: &M365Cfg) -> Source {
+fn source(cfg: &CalendarCfg, m365: &Account) -> Source {
     if crate::m365::is_m365(&cfg.provider) {
         Source::Microsoft365(m365.clone())
     } else {
@@ -46,26 +47,27 @@ fn source(cfg: &CalendarCfg, m365: &M365Cfg) -> Source {
 fn current_source(cfg: &SharedConfig, slot: u8) -> Option<Source> {
     let cfg = cfg.lock().unwrap();
     cfg.calendar_for(slot)
-        .map(|settings| source(settings, &cfg.m365))
+        .map(|settings| source(settings, &cfg.m365_account(settings.m365_account)))
 }
 
-fn pick_slot(c: &Config, slot: u8) -> ((CalendarCfg, M365Cfg), u64, bool) {
+fn pick_slot(c: &Config, slot: u8) -> ((CalendarCfg, Account), u64, bool) {
     let mut settings = c.calendar_for(slot).cloned().unwrap_or_default();
     settings.name.clear();
     let exists = c.calendar_for(slot).is_some();
+    let account = c.m365_account(settings.m365_account);
     let configured = if crate::m365::is_m365(&settings.provider) {
-        c.m365.signed_in()
+        account.cfg.signed_in()
     } else {
         !settings.username.is_empty()
     };
     (
-        (settings.clone(), c.m365.clone()),
+        (settings.clone(), account),
         settings.refresh_secs,
         exists && configured,
     )
 }
 
-fn fetch((cfg, m365): &(CalendarCfg, M365Cfg)) -> Result<(Lines, String), String> {
+fn fetch((cfg, m365): &(CalendarCfg, Account)) -> Result<(Lines, String), String> {
     let f = crate::caldav::fetch_from(cfg, m365)?;
     let mut summary = format!(
         "{} calendars, {} events in the next 14 days",

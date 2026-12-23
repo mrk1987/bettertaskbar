@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::config::{Config, M365Cfg, MailCfg, SharedConfig};
+use crate::config::{Config, MailCfg, SharedConfig};
 use crate::icons::IconCache;
 use crate::imap::Unread;
+use crate::m365::Account;
 use crate::widgets::calendar::{compact_width, two_lines_fixed};
 use crate::widgets::{Update, Widget};
 
@@ -28,11 +29,11 @@ pub struct MailWidget {
 
 #[derive(PartialEq)]
 enum Source {
-    Microsoft365(M365Cfg),
+    Microsoft365(Account),
     Server(String, u16, String, String, String),
 }
 
-fn source(cfg: &MailCfg, m365: &M365Cfg) -> Source {
+fn source(cfg: &MailCfg, m365: &Account) -> Source {
     if crate::m365::is_m365(&cfg.provider) {
         Source::Microsoft365(m365.clone())
     } else {
@@ -49,30 +50,27 @@ fn source(cfg: &MailCfg, m365: &M365Cfg) -> Source {
 fn current_source(cfg: &SharedConfig, slot: u8) -> Option<Source> {
     let cfg = cfg.lock().unwrap();
     cfg.mail_for(slot)
-        .map(|settings| source(settings, &cfg.m365))
+        .map(|settings| source(settings, &cfg.m365_account(settings.m365_account)))
 }
 
-fn pick_slot(c: &Config, slot: u8) -> ((MailCfg, M365Cfg), u64, bool) {
+fn pick_slot(c: &Config, slot: u8) -> ((MailCfg, Account), u64, bool) {
     let mut settings = c.mail_for(slot).cloned().unwrap_or_default();
     let exists = c.mail_for(slot).is_some();
     // The display name and rotation interval only affect drawing.
     let refresh_secs = settings.refresh_secs;
     settings.rotate_secs = 0;
     settings.name.clear();
+    let account = c.m365_account(settings.m365_account);
     let configured = if crate::m365::is_m365(&settings.provider) {
-        c.m365.signed_in()
+        account.cfg.signed_in()
     } else {
         !settings.username.is_empty()
     };
-    (
-        (settings, c.m365.clone()),
-        refresh_secs,
-        exists && configured,
-    )
+    ((settings, account), refresh_secs, exists && configured)
 }
 
 /// Unread mail from whichever source Mail is set to: IMAP or Microsoft 365.
-pub fn fetch_unread(mail: &MailCfg, m365: &M365Cfg) -> Result<Unread, String> {
+pub fn fetch_unread(mail: &MailCfg, m365: &Account) -> Result<Unread, String> {
     if crate::m365::is_m365(&mail.provider) {
         crate::m365::unread(m365)
     } else {
@@ -80,7 +78,7 @@ pub fn fetch_unread(mail: &MailCfg, m365: &M365Cfg) -> Result<Unread, String> {
     }
 }
 
-fn fetch((cfg, m365): &(MailCfg, M365Cfg)) -> Result<(Unread, String), String> {
+fn fetch((cfg, m365): &(MailCfg, Account)) -> Result<(Unread, String), String> {
     let unread = fetch_unread(cfg, m365)?;
     let summary = format!("{} unread", unread.count);
     Ok((unread, summary))
@@ -266,6 +264,20 @@ mod tests {
             Kind::Mail(slot).default_url(&cfg),
             "https://outlook.office.com/mail/"
         );
+        assert_eq!(work.1.cfg.account, "work");
+        cfg.set_m365(
+            1,
+            crate::config::M365Cfg {
+                client_id: "client".into(),
+                account: "other".into(),
+                ..Default::default()
+            },
+        );
+        cfg.mail_for_mut(slot).unwrap().m365_account = 1;
+        assert_eq!(pick_slot(&cfg, slot).0 .1.cfg.account, "other");
+        cfg.mail_for_mut(slot).unwrap().m365_account = 9;
+        assert!(!pick_slot(&cfg, slot).2, "no such account");
+        cfg.mail_for_mut(slot).unwrap().m365_account = 0;
         cfg.mail_for_mut(slot).unwrap().name = "Work".into();
         assert!(pick_slot(&cfg, slot).0 == work);
         cfg.mail_slots.remove(&slot);

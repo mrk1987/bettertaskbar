@@ -8,6 +8,11 @@ Notable changes to BetterTaskbar. Versions follow
 - Add up to four Mail and four Calendar pills, each with its own source and
   name. The dashboard's **Add widget** menu also adds Next Departure pills.
   New pills appear immediately, and widget settings pages have an on/off switch.
+- Several Microsoft 365 accounts: each Mail and Calendar pill chooses its own,
+  and signing out of one leaves the others signed in.
+- The Mail, Calendar and Next Departure pages name each pill instead of
+  numbering it, and say **+ Add mail account**, **+ Add calendar** or
+  **+ Add departure**. The source comes first on the Mail and Calendar pages.
 
 ### Added
 

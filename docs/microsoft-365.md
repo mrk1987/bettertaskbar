@@ -45,9 +45,29 @@ proves itself with PKCE.
    where the dashboard is waiting. The tab confirms the browser step is
    complete and directs you back to the dashboard to see the result.
 
-The sign-in and the source are saved at once. Mail and Calendar share the same
-sign-in: set the other page's **Source** to Microsoft 365 and save, without
-signing in again.
+The sign-in and the source are saved at once. To use the same account in
+another Mail or Calendar widget, set its **Source** to Microsoft 365, choose
+the account and save. You do not have to sign in again.
+
+### More than one account
+
+1. On the **Mail** or **Calendar** page, choose **+ Add mail account** or
+   **+ Add calendar** to get another widget.
+2. Set its **Source** to **Microsoft 365**.
+3. Choose **+ Use another account**. The application ID and tenant are filled
+   in from the account you came from. Change them if the other organisation has
+   its own app registration.
+4. Sign in. Microsoft's page asks which account to use: pick the other one, or
+   **Use another account** if it is not listed.
+
+**Account** lists everyone who is signed in, and each widget remembers its own
+choice. **Sign out** covers one account: the widgets that use it are named, and
+the others carry on. An account stays in the list after you remove its last
+widget, until you sign out of it.
+
+An app registered for *this organizational directory only* accepts users from
+that organisation. For an account in another one, use an app registered there,
+or register yours for *any organizational directory*.
 
 ### Sign in with a code
 
@@ -59,7 +79,8 @@ browser sign-in instead.
 
 ## Settings
 
-Under `m365` in [widgets.json](configuration.md), shared by every Mail and Calendar pill:
+In [widgets.json](configuration.md). The first account is `m365`; more are in
+`m365_accounts`, numbered `"1"` to `"15"`:
 
 ```json
 "m365": {
@@ -67,8 +88,11 @@ Under `m365` in [widgets.json](configuration.md), shared by every Mail and Calen
   "tenant": "organizations",
   "account": "you@example.com"
 },
+"m365_accounts": {
+  "1": { "client_id": "...", "tenant": "example.org", "account": "you@example.org" }
+},
 "mail":     { "provider": "m365", ... },
-"calendar": { "provider": "m365", ... }
+"calendar": { "provider": "m365", "m365_account": 1, ... }
 ```
 
 - `client_id`: the app registration's application id.
@@ -77,6 +101,8 @@ Under `m365` in [widgets.json](configuration.md), shared by every Mail and Calen
   the widgets then show `Sign in to Microsoft 365 in the dashboard`.
 - `provider`: `"m365"` on `mail` or `calendar` uses Microsoft 365. The other
   values are `"imap"` and `"caldav"` (the defaults).
+- `m365_account`: the number of the account this widget reads. Left out, it is
+  the first (`m365`). A number that does not exist counts as signed out.
 
 `refresh_secs` and `rotate_secs` work as for IMAP and CalDAV. Host, port and
 password fields are ignored while the source is Microsoft 365.
@@ -84,15 +110,16 @@ password fields are ignored while the source is Microsoft 365.
 ## Where the sign-in is kept
 
 The refresh token is encrypted with Windows DPAPI for your Windows user and
-stored in `%APPDATA%\BetterTaskbar\m365-token.bin`. Another Windows user, or
-the file copied to another PC, cannot decrypt it. Each widget process trades
+stored in `%APPDATA%\BetterTaskbar\m365-token.bin`, or `m365-token-<number>.bin`
+for the accounts after the first. Another Windows user, or the file copied to
+another PC, cannot decrypt it. Each widget process trades
 it for a short-lived access token that it keeps in memory only. Tokens never
 appear in `widgets.json`, in errors or in `widgets.log`.
 
-**Sign out** in the dashboard deletes the file. To cut access from Microsoft's
+**Sign out** in the dashboard deletes that account's file. To cut access from Microsoft's
 side as well, revoke the sessions in Entra or remove the app's consent under
-[My Apps](https://myapps.microsoft.com). Changing the application id or the
-tenant also signs you out: a token belongs to one app and one tenant.
+[My Apps](https://myapps.microsoft.com). A token belongs to one app and one
+tenant, so sign out before you change the application ID or the tenant.
 
 ## How it fetches
 
@@ -120,6 +147,5 @@ Run `bettertaskbar-widgets.exe --check=mail | more` (or `--check=calendar`).
 | `AADSTS53003` | Blocked by a Conditional Access policy. Try the other sign-in method, or ask IT. |
 | `HTTP 403` | The app lacks `Mail.Read` or `Calendars.Read`, or consent for them. |
 
-Signing in changes the source of the pill where sign-in started. Set the
-source of any other pill to Microsoft 365 to reuse the same account. Other
-pills can keep their own IMAP or CalDAV sources.
+Signing in changes the source of the widget where sign-in started. Other
+widgets keep their own source and account.

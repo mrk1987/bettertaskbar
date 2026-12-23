@@ -212,6 +212,8 @@ struct SignIn {
     /// Started from the Mail page (else Calendar): that page's source is
     /// switched to Microsoft 365 when it succeeds.
     kind: Kind,
+    /// The number of the account being signed in to.
+    account: u8,
     /// The settings signed in with.
     with: config::M365Cfg,
     rx: Receiver<SignInEvent>,
@@ -324,6 +326,7 @@ impl Dashboard {
             || self.base.mail != self.draft.mail
             || self.base.mail_slots != self.draft.mail_slots
             || self.base.m365 != self.draft.m365
+            || self.base.m365_accounts != self.draft.m365_accounts
             || self.base.departures != self.draft.departures
             || self.base.departure_slots != self.draft.departure_slots
             || self.base.news != self.draft.news
@@ -333,38 +336,17 @@ impl Dashboard {
             || self.studio.dirty()
     }
     fn save(&mut self, all: bool) -> bool {
-        let mut draft = settings_for_save(&self.base, &self.draft, self.page, all);
+        let draft = settings_for_save(&self.base, &self.draft, self.page, all);
         if let Err(error) = validate(&draft) {
             self.notice = Some((false, error));
             return false;
         }
         let base = self.base.clone();
-        // A sign-in belongs to one app and tenant. If either changed, the
-        // stored refresh token is for the old one: drop it, not just the
-        // displayed account name, so it cannot come back on a re-entry.
-        let identity_changed = (
-            draft.m365.client_id.trim().to_ascii_lowercase(),
-            draft.m365.tenant.trim().to_ascii_lowercase(),
-        ) != (
-            base.m365.client_id.trim().to_ascii_lowercase(),
-            base.m365.tenant.trim().to_ascii_lowercase(),
-        );
         match config::try_update_checked(&self.cfg, |latest| {
             merge_settings(latest, &base, &draft);
             validate(latest)
         }) {
             Ok(()) => {
-                let sign_out_error = if identity_changed {
-                    crate::m365::sign_out()
-                        .and_then(|()| config::try_update(&self.cfg, |c| c.m365.account.clear()))
-                        .map(|()| {
-                            draft.m365.account.clear();
-                            self.draft.m365.account.clear();
-                        })
-                        .err()
-                } else {
-                    None
-                };
                 self.base.weather = draft.weather.clone();
                 self.base.calendar = draft.calendar.clone();
                 if all || self.page == Page::Calendar {
@@ -378,8 +360,9 @@ impl Dashboard {
                     self.base.mail_slots.clone_from(&saved);
                     self.draft.mail_slots = saved;
                 }
-                if sign_out_error.is_none() {
-                    self.base.m365 = draft.m365.clone();
+                if all || matches!(self.page, Page::Mail | Page::Calendar) {
+                    let saved = self.cfg.lock().unwrap().clone();
+                    take_saved_accounts(&mut self.base, &mut self.draft, &saved);
                 }
                 self.base.departures = draft.departures.clone();
                 if all || self.page == Page::Departures {
@@ -400,15 +383,11 @@ impl Dashboard {
                     }
                 }
                 drop(latest);
-                let saved = sign_out_error.is_none();
-                self.notice = Some(match sign_out_error {
-                    Some(error) => (false, error),
-                    None => (
-                        true,
-                        tr("Settings saved. Widgets pick up changes automatically.").into(),
-                    ),
-                });
-                saved
+                self.notice = Some((
+                    true,
+                    tr("Settings saved. Widgets pick up changes automatically.").into(),
+                ));
+                true
             }
             Err(error) => {
                 self.notice = Some((false, error));
@@ -446,6 +425,7 @@ impl Dashboard {
             &fresh.mail_slots,
         );
         sync!(m365);
+        sync!(m365_accounts);
         sync!(departures);
         refresh_slots(
             &mut self.base.departure_slots,
@@ -629,22 +609,40 @@ impl Dashboard {
         drop(latest);
         self.page = Page::of(kind);
         self.select_slot(kind);
+        self.notice = Some((
+            true,
+            trf(
+                "{widget} added. Set it up below.",
+                &[("widget", &kind.display_name(&self.draft))],
+            ),
+        ));
     }
 
     fn slot_row(&mut self, ui: &mut egui::Ui, family: fn(u8) -> Kind, limit: u8, selected: u8) {
         ui.horizontal_wrapped(|ui| {
             for slot in 0..limit {
                 let kind = family(slot);
-                if kind.exists(&self.draft)
-                    && ui
-                        .selectable_label(selected == slot, (slot + 1).to_string())
-                        .on_hover_text(kind.display_name(&self.draft))
-                        .clicked()
-                {
+                if !kind.exists(&self.draft) {
+                    continue;
+                }
+                let name = kind.display_name(&self.draft);
+                let mut tab = ui.selectable_label(selected == slot, shorten(&name));
+                if let Some(source) = source_summary(&self.draft, kind) {
+                    tab = tab.on_hover_text(format!("{name}\n{source}"));
+                }
+                if tab.clicked() {
                     self.select_slot(kind);
                 }
             }
-            if ui.button("+").on_hover_text(tr("Add")).clicked() {
+            let room = (0..limit).any(|slot| !family(slot).exists(&self.base));
+            if ui
+                .add_enabled(
+                    room,
+                    egui::Button::new(format!("+ {}", add_label(family(0)))),
+                )
+                .on_disabled_hover_text(tr("All pill slots are in use."))
+                .clicked()
+            {
                 self.add_slot(family);
             }
             if selected != 0 && ui.button(tr("Remove this pill")).clicked() {
@@ -713,12 +711,13 @@ impl Dashboard {
                     Kind::Calendar,
                     Kind::Departures,
                 ] {
-                    if ui.button(family(0).label()).clicked() {
+                    if ui.button(add_label(family(0))).clicked() {
                         self.add_slot(family);
                         ui.close();
                     }
                 }
             });
+            ui.add_space(12.0);
         }
         let current = self.cfg.lock().unwrap().clone();
         if usage_only {
@@ -762,7 +761,9 @@ impl Dashboard {
                                 .size(16.0)
                                 .strong(),
                         );
-                        ui.label(egui::RichText::new(description(kind)).color(style::MUTED));
+                        let detail = source_summary(&current, kind)
+                            .unwrap_or_else(|| description(kind).to_owned());
+                        ui.label(egui::RichText::new(detail).color(style::MUTED));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.widget_toggle(ui, kind);
@@ -1068,17 +1069,15 @@ impl Dashboard {
             self.calendar_slot
         };
         let kind = family(slot);
-        self.widget_toggle(ui, kind);
-        style::group(ui, |ui| {
-            let name = if mail {
-                &mut self.draft.mail_for_mut(slot).unwrap().name
+        ui.colored_label(
+            style::MUTED,
+            if mail {
+                tr("Each mail account gets its own widget on the taskbar.")
             } else {
-                &mut self.draft.calendar_for_mut(slot).unwrap().name
-            };
-            style::field(ui, tr("Name"), name, false);
-            self.action_settings(ui, kind);
-        });
-        ui.add_space(12.0);
+                tr("Each calendar gets its own widget on the taskbar.")
+            },
+        );
+        self.widget_toggle(ui, kind);
         let m365 = style::group(ui, |ui| {
             let (provider, choices): (&mut String, [(&str, &str); 2]) = if mail {
                 (
@@ -1116,7 +1115,14 @@ impl Dashboard {
                     }
                 });
             });
-            crate::m365::is_m365(provider)
+            let m365 = crate::m365::is_m365(provider);
+            let name = if mail {
+                &mut self.draft.mail_for_mut(slot).unwrap().name
+            } else {
+                &mut self.draft.calendar_for_mut(slot).unwrap().name
+            };
+            style::field(ui, tr("Name"), name, false);
+            m365
         });
         ui.add_space(12.0);
         if m365 {
@@ -1189,6 +1195,17 @@ impl Dashboard {
             }
         });
         ui.add_space(12.0);
+        self.test_connection(ui, kind);
+        ui.add_space(12.0);
+        style::group(ui, |ui| self.action_settings(ui, kind));
+    }
+
+    fn test_connection(&mut self, ui: &mut egui::Ui, kind: Kind) {
+        let (mail, slot) = match kind {
+            Kind::Mail(slot) => (true, slot),
+            Kind::Calendar(slot) => (false, slot),
+            _ => return,
+        };
         if ui
             .add_enabled(
                 self.test.is_none(),
@@ -1208,22 +1225,23 @@ impl Dashboard {
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
                 let result = if mail {
-                    crate::widgets::mail::fetch_unread(draft.mail_for(slot).unwrap(), &draft.m365)
-                        .map(|u| {
-                            trf(
-                                "Connected. {count} unread messages.",
-                                &[("count", &u.count)],
-                            )
-                        })
+                    let mail = draft.mail_for(slot).unwrap();
+                    let account = draft.m365_account(mail.m365_account);
+                    crate::widgets::mail::fetch_unread(mail, &account).map(|u| {
+                        trf(
+                            "Connected. {count} unread messages.",
+                            &[("count", &u.count)],
+                        )
+                    })
                 } else {
-                    crate::caldav::fetch_from(draft.calendar_for(slot).unwrap(), &draft.m365).map(
-                        |f| {
-                            trf(
-                                "Connected. {calendars} calendars, {events} upcoming events.",
-                                &[("calendars", &f.calendars), ("events", &f.events)],
-                            )
-                        },
-                    )
+                    let calendar = draft.calendar_for(slot).unwrap();
+                    let account = draft.m365_account(calendar.m365_account);
+                    crate::caldav::fetch_from(calendar, &account).map(|f| {
+                        trf(
+                            "Connected. {calendars} calendars, {events} upcoming events.",
+                            &[("calendars", &f.calendars), ("events", &f.events)],
+                        )
+                    })
                 };
                 let result = result.map_err(|error| {
                     let secret = if mail {
@@ -1246,33 +1264,23 @@ impl Dashboard {
         }
     }
 
-    /// Microsoft 365 app id, tenant and sign-in, shared by Mail and Calendar.
+    /// The account a pill reads: a picker, then either who is signed in or the
+    /// app registration and the sign-in buttons.
     fn m365_settings(&mut self, ui: &mut egui::Ui, kind: Kind) {
+        let mut id = m365_id(&self.draft, kind);
+        if id >= config::M365_ACCOUNTS {
+            id = 0;
+            set_m365_id(&mut self.draft, kind, id);
+        }
+        if self.draft.m365_for(id).is_none() {
+            self.draft.set_m365(id, config::M365Cfg::default());
+        }
+        let busy = self.sign_in.is_some();
         style::group(ui, |ui| {
-            let busy = self.sign_in.is_some();
-            ui.add_enabled_ui(!busy, |ui| {
-                let c = &mut self.draft.m365;
-                style::field(ui, tr("Application (client) ID"), &mut c.client_id, false);
-                style::field(ui, tr("Tenant"), &mut c.tenant, false);
-            });
-            ui.colored_label(
-                style::MUTED,
-                tr("From your app registration in Microsoft Entra ID. “organizations” works for most work accounts. See docs/microsoft-365.md."),
-            );
-            // A sign-in belongs to one app and tenant; editing either signs
-            // the draft out until it is changed back.
-            let same_app = (
-                self.draft.m365.client_id.trim(),
-                self.draft.m365.tenant.trim(),
-            ) == (
-                self.base.m365.client_id.trim(),
-                self.base.m365.tenant.trim(),
-            );
-            self.draft.m365.account = if same_app {
-                self.base.m365.account.clone()
-            } else {
-                String::new()
-            };
+            ui.add_enabled_ui(!busy, |ui| self.m365_picker(ui, kind, id));
+            // The picker may have switched account and dropped the old one.
+            let id = m365_id(&self.draft, kind);
+            let account = self.draft.m365_account(id).cfg;
             ui.add_space(8.0);
             if let Some(sign_in) = &self.sign_in {
                 match (&sign_in.prompt, &sign_in.browser_url) {
@@ -1309,28 +1317,56 @@ impl Dashboard {
                         sign_in.cancel.store(true, Ordering::SeqCst);
                     }
                 });
-            } else if self.draft.m365.signed_in() {
-                ui.horizontal(|ui| {
+            } else if account.signed_in() {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(trf(
                         "Signed in as {account}.",
-                        &[("account", &self.draft.m365.account)],
+                        &[("account", &account.account)],
                     ));
                     if ui.button(tr("Sign out")).clicked() {
-                        self.m365_sign_out();
+                        self.m365_sign_out(id);
                     }
                 });
+                let others = also_using(&self.draft, kind, id);
+                if !others.is_empty() {
+                    ui.colored_label(
+                        style::MUTED,
+                        trf(
+                            "Also used by {widgets}. Signing out affects them too.",
+                            &[("widgets", &others.join(", "))],
+                        ),
+                    );
+                }
+                ui.colored_label(
+                    style::MUTED,
+                    trf(
+                        "Application ID {id}, tenant {tenant}. Sign out to change them.",
+                        &[("id", &account.client_id), ("tenant", &account.tenant)],
+                    ),
+                );
             } else {
-                ui.label(tr("Not signed in."));
-                ui.horizontal(|ui| {
-                    if ui.button(tr("Sign in with browser")).clicked() {
-                        self.m365_sign_in(ui.ctx(), kind, false);
+                if let Some(c) = self.draft.m365_for_mut(id) {
+                    style::field(ui, tr("Application (client) ID"), &mut c.client_id, false);
+                    style::field(ui, tr("Tenant"), &mut c.tenant, false);
+                }
+                ui.colored_label(
+                    style::MUTED,
+                    tr("From your app registration in Microsoft Entra ID. “organizations” works for most work accounts. See docs/microsoft-365.md."),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(egui::Button::new(tr("Sign in with browser")).fill(style::ACCENT))
+                        .clicked()
+                    {
+                        self.m365_sign_in(ui.ctx(), kind, id, false);
                     }
                     if ui
                         .button(tr("Sign in with a code"))
                         .on_hover_text(tr("For when the browser sign-in cannot reach this PC. Some organisations block this method."))
                         .clicked()
                     {
-                        self.m365_sign_in(ui.ctx(), kind, true);
+                        self.m365_sign_in(ui.ctx(), kind, id, true);
                     }
                 });
             }
@@ -1343,8 +1379,54 @@ impl Dashboard {
         ui.add_space(12.0);
     }
 
-    fn m365_sign_in(&mut self, ctx: &egui::Context, kind: Kind, with_code: bool) {
-        let with = self.draft.m365.clone();
+    /// Choose between the signed-in accounts, or start on another one.
+    fn m365_picker(&mut self, ui: &mut egui::Ui, kind: Kind, id: u8) {
+        let name = |cfg: &config::M365Cfg| {
+            if cfg.signed_in() {
+                cfg.account.clone()
+            } else {
+                tr("New account").to_owned()
+            }
+        };
+        let choices: Vec<(u8, String)> = (0..config::M365_ACCOUNTS)
+            .filter_map(|n| self.draft.m365_for(n).map(|cfg| (n, cfg)))
+            .filter(|(n, cfg)| *n == id || cfg.signed_in())
+            .map(|(n, cfg)| (n, name(cfg)))
+            .collect();
+        let signed_in = self.draft.m365_for(id).is_some_and(|c| c.signed_in());
+        let mut chosen = id;
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label(tr("Account"));
+            egui::ComboBox::from_id_salt(("m365-account", kind.key()))
+                .selected_text(name(self.draft.m365_for(id).unwrap()))
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for (n, text) in &choices {
+                        ui.selectable_value(&mut chosen, *n, text);
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+            if signed_in && ui.button(tr("+ Use another account")).clicked() {
+                match self.draft.add_m365_account(id, &self.base) {
+                    Some(new) => chosen = new,
+                    None => {
+                        self.notice = Some((
+                            false,
+                            tr("No room for more Microsoft 365 accounts. Sign out of one you no longer use.").into(),
+                        ))
+                    }
+                }
+            }
+        });
+        if chosen != id {
+            set_m365_id(&mut self.draft, kind, chosen);
+            self.draft.prune_m365();
+        }
+    }
+
+    fn m365_sign_in(&mut self, ctx: &egui::Context, kind: Kind, account: u8, with_code: bool) {
+        let with = self.draft.m365_account(account).cfg;
         if !crate::m365::valid_client_id(&with.client_id) {
             self.notice = Some((false, tr("Enter the application (client) ID from Microsoft Entra ID; it looks like 0b1e6f2a-4c3d-….").into()));
             return;
@@ -1391,6 +1473,7 @@ impl Dashboard {
         }
         self.sign_in = Some(SignIn {
             kind,
+            account,
             with,
             rx,
             cancel,
@@ -1420,7 +1503,12 @@ impl Dashboard {
             }
             SignInEvent::Done(result) => result,
         };
-        let SignIn { kind, mut with, .. } = self.sign_in.take().unwrap();
+        let SignIn {
+            kind,
+            account,
+            mut with,
+            ..
+        } = self.sign_in.take().unwrap();
         let completed = match result {
             Ok(completed) => completed,
             Err(e) => {
@@ -1432,14 +1520,17 @@ impl Dashboard {
             }
         };
         with.account = completed.account().to_owned();
+        let id = sign_in_target(&self.cfg.lock().unwrap(), account, &with);
         let saved = if kind.exists(&self.draft) {
-            config::save_sign_in(&self.cfg, completed, |c| apply_sign_in(c, kind, &with))
+            config::save_sign_in(&self.cfg, completed, id, |c| {
+                apply_sign_in(c, kind, id, &with)
+            })
         } else {
             Err(tr("This pill no longer exists.").into())
         };
         if saved.is_ok() {
             for c in [&mut self.base, &mut self.draft] {
-                let _ = apply_sign_in(c, kind, &with);
+                let _ = apply_sign_in(c, kind, id, &with);
             }
         }
         self.notice = Some(match saved {
@@ -1455,12 +1546,12 @@ impl Dashboard {
         });
     }
 
-    fn m365_sign_out(&mut self) {
-        let result = crate::m365::sign_out()
-            .and_then(|()| config::try_update(&self.cfg, |c| c.m365.account.clear()));
+    fn m365_sign_out(&mut self, id: u8) {
+        let result = crate::m365::sign_out(id)
+            .and_then(|()| config::try_update(&self.cfg, |c| apply_sign_out(c, id)));
         if result.is_ok() {
-            self.base.m365.account.clear();
-            self.draft.m365.account.clear();
+            apply_sign_out(&mut self.base, id);
+            apply_sign_out(&mut self.draft, id);
         }
         self.notice = Some(match result {
             Ok(()) => (true, tr("Signed out of Microsoft 365.").into()),
@@ -2003,11 +2094,18 @@ fn validate(c: &Config) -> Result<(), String> {
         {
             return Err(tr("Choose a source for Mail and Calendar.").into());
         }
-        if crate::m365::is_m365(&mail.provider) || crate::m365::is_m365(&calendar.provider) {
-            if !crate::m365::valid_client_id(&c.m365.client_id) {
+        for (provider, account) in [
+            (&mail.provider, mail.m365_account),
+            (&calendar.provider, calendar.m365_account),
+        ] {
+            if !crate::m365::is_m365(provider) {
+                continue;
+            }
+            let account = c.m365_account(account).cfg;
+            if !crate::m365::valid_client_id(&account.client_id) {
                 return Err(tr("Enter the application (client) ID from Microsoft Entra ID; it looks like 0b1e6f2a-4c3d-….").into());
             }
-            if !crate::m365::valid_tenant(&c.m365.tenant) {
+            if !crate::m365::valid_tenant(&account.tenant) {
                 return Err(tr("Enter “organizations”, or your tenant’s domain or ID.").into());
             }
         }
@@ -2072,7 +2170,99 @@ fn refresh_slots<T: Clone + PartialEq>(
     base.retain(|slot, _| fresh.contains_key(slot));
 }
 
-fn apply_sign_in(c: &mut Config, kind: Kind, with: &config::M365Cfg) -> Result<(), String> {
+/// The Microsoft 365 account number of a Mail or Calendar pill.
+fn m365_id(c: &Config, kind: Kind) -> u8 {
+    match kind {
+        Kind::Mail(slot) => c.mail_for(slot).map(|s| s.m365_account),
+        Kind::Calendar(slot) => c.calendar_for(slot).map(|s| s.m365_account),
+        _ => None,
+    }
+    .unwrap_or(0)
+}
+
+fn set_m365_id(c: &mut Config, kind: Kind, id: u8) {
+    match kind {
+        Kind::Mail(slot) => {
+            if let Some(s) = c.mail_for_mut(slot) {
+                s.m365_account = id;
+            }
+        }
+        Kind::Calendar(slot) => {
+            if let Some(s) = c.calendar_for_mut(slot) {
+                s.m365_account = id;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn uses_m365(c: &Config, kind: Kind) -> bool {
+    match kind {
+        Kind::Mail(slot) => c.mail_for(slot).map(|s| &s.provider),
+        Kind::Calendar(slot) => c.calendar_for(slot).map(|s| &s.provider),
+        _ => None,
+    }
+    .is_some_and(|provider| crate::m365::is_m365(provider))
+}
+
+/// The other pills that read the same Microsoft 365 account.
+fn also_using(c: &Config, kind: Kind, id: u8) -> Vec<String> {
+    crate::app::user_facing_kinds(c)
+        .filter(|&other| other != kind && uses_m365(c, other) && m365_id(c, other) == id)
+        .map(|other| other.display_name(c))
+        .collect()
+}
+
+/// Which account a Mail or Calendar pill shows, once it has been set up.
+fn source_summary(c: &Config, kind: Kind) -> Option<String> {
+    if uses_m365(c, kind) {
+        let account = c.m365_account(m365_id(c, kind)).cfg;
+        let who = if account.signed_in() {
+            account.account
+        } else {
+            tr("not signed in").to_owned()
+        };
+        return Some(format!("Microsoft 365 · {who}"));
+    }
+    let (source, username) = match kind {
+        Kind::Mail(slot) => ("IMAP", &c.mail_for(slot)?.username),
+        Kind::Calendar(slot) => ("CalDAV", &c.calendar_for(slot)?.username),
+        _ => return None,
+    };
+    (!username.trim().is_empty()).then(|| format!("{source} · {}", username.trim()))
+}
+
+fn add_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Mail(_) => tr("Add mail account"),
+        Kind::Calendar(_) => tr("Add calendar"),
+        _ => tr("Add departure"),
+    }
+}
+
+/// A name short enough for a tab.
+fn shorten(name: &str) -> String {
+    const MAX: usize = 24;
+    let name = name.trim();
+    if name.chars().count() <= MAX {
+        return name.to_owned();
+    }
+    let short: String = name.chars().take(MAX - 1).collect();
+    format!("{}…", short.trim_end())
+}
+
+/// Where a finished sign-in belongs. Someone already signed in through the
+/// same app keeps their number, so the account is not listed twice.
+fn sign_in_target(c: &Config, requested: u8, with: &config::M365Cfg) -> u8 {
+    (0..config::M365_ACCOUNTS)
+        .find(|&id| {
+            c.m365_for(id)
+                .is_some_and(|cfg| crate::m365::same_sign_in(cfg, with))
+        })
+        .unwrap_or(requested)
+}
+
+fn apply_sign_in(c: &mut Config, kind: Kind, id: u8, with: &config::M365Cfg) -> Result<(), String> {
     let provider = match kind {
         Kind::Mail(slot) => c.mail_for_mut(slot).map(|settings| &mut settings.provider),
         Kind::Calendar(slot) => c
@@ -2082,13 +2272,38 @@ fn apply_sign_in(c: &mut Config, kind: Kind, with: &config::M365Cfg) -> Result<(
     }
     .ok_or_else(|| tr("This pill no longer exists.").to_owned())?;
     *provider = crate::m365::PROVIDER.into();
-    c.m365 = with.clone();
+    set_m365_id(c, kind, id);
+    c.set_m365(id, with.clone());
+    c.prune_m365();
     Ok(())
+}
+
+/// After a save, both copies hold the saved accounts. The draft also keeps
+/// one not signed in yet that an unsaved pill on the other page points to.
+fn take_saved_accounts(base: &mut Config, draft: &mut Config, saved: &Config) {
+    for c in [&mut *base, &mut *draft] {
+        c.m365 = saved.m365.clone();
+    }
+    base.m365_accounts = saved.m365_accounts.clone();
+    let edited = std::mem::replace(&mut draft.m365_accounts, saved.m365_accounts.clone());
+    for (id, cfg) in edited {
+        if !cfg.signed_in() && draft.uses_m365(id) {
+            draft.m365_accounts.entry(id).or_insert(cfg);
+        }
+    }
+}
+
+fn apply_sign_out(c: &mut Config, id: u8) {
+    if let Some(cfg) = c.m365_for_mut(id) {
+        cfg.account.clear();
+    }
+    c.prune_m365();
 }
 
 fn test_settings_match(tested: &Config, current: &Config, kind: Kind) -> bool {
     kind.exists(current)
-        && tested.m365 == current.m365
+        && tested.m365_account(m365_id(tested, kind))
+            == current.m365_account(m365_id(current, kind))
         && match kind {
             Kind::Mail(slot) => tested.mail_for(slot) == current.mail_for(slot),
             Kind::Calendar(slot) => tested.calendar_for(slot) == current.calendar_for(slot),
@@ -2107,11 +2322,13 @@ fn settings_for_save(base: &Config, draft: &Config, page: Page, all: bool) -> Co
             selected.calendar = draft.calendar.clone();
             selected.calendar_slots = draft.calendar_slots.clone();
             selected.m365 = draft.m365.clone();
+            selected.m365_accounts = draft.m365_accounts.clone();
         }
         Page::Mail => {
             selected.mail = draft.mail.clone();
             selected.mail_slots = draft.mail_slots.clone();
             selected.m365 = draft.m365.clone();
+            selected.m365_accounts = draft.m365_accounts.clone();
         }
         Page::Departures => {
             selected.departures = draft.departures.clone();
@@ -2195,7 +2412,31 @@ fn merge_settings(latest: &mut Config, base: &Config, draft: &Config) {
     }
     macro_rules! fields {($group:ident,$($field:ident),+)=>{$(if draft.$group.$field!=base.$group.$field{latest.$group.$field=draft.$group.$field.clone();})+}}
     fields!(weather, place, favorites, refresh_secs);
-    fields!(m365, client_id, tenant, account);
+    // Who is signed in is saved by the sign-in and sign-out themselves. An
+    // app id or tenant edited here belongs to an account not signed in yet.
+    for id in 0..config::M365_ACCOUNTS {
+        let Some(edited) = draft.m365_for(id) else {
+            continue;
+        };
+        match (base.m365_for(id), latest.m365_for_mut(id)) {
+            (Some(before), Some(current)) if !current.signed_in() => {
+                if edited.client_id != before.client_id {
+                    current.client_id = edited.client_id.clone();
+                }
+                if edited.tenant != before.tenant {
+                    current.tenant = edited.tenant.clone();
+                }
+            }
+            (None, None) => latest.set_m365(
+                id,
+                config::M365Cfg {
+                    account: String::new(),
+                    ..edited.clone()
+                },
+            ),
+            _ => {}
+        }
+    }
     macro_rules! merge_source {
         ($primary:ident, $slots:ident, $limit:expr, $($field:ident),+) => {
             fields!($primary, $($field),+);
@@ -2220,6 +2461,7 @@ fn merge_settings(latest: &mut Config, base: &Config, draft: &Config) {
         config::CALENDAR_SLOTS,
         name,
         provider,
+        m365_account,
         host,
         port,
         tls,
@@ -2234,6 +2476,7 @@ fn merge_settings(latest: &mut Config, base: &Config, draft: &Config) {
         config::MAIL_SLOTS,
         name,
         provider,
+        m365_account,
         host,
         port,
         security,
@@ -2242,6 +2485,7 @@ fn merge_settings(latest: &mut Config, base: &Config, draft: &Config) {
         refresh_secs,
         rotate_secs
     );
+    latest.prune_m365();
     fields!(
         departures,
         name,
@@ -2303,6 +2547,7 @@ mod tests {
             let (sign_in_tx, rx) = mpsc::channel();
             dashboard.sign_in = Some(SignIn {
                 kind,
+                account: 0,
                 with: Default::default(),
                 rx,
                 cancel: cancel.clone(),
@@ -2652,12 +2897,12 @@ mod tests {
             account: "test account".into(),
             ..Default::default()
         };
-        apply_sign_in(&mut latest, kind, &with).unwrap();
+        apply_sign_in(&mut latest, kind, 0, &with).unwrap();
         assert_eq!(latest.mail.provider, "imap");
         assert_eq!(latest.mail_for(slot).unwrap().provider, "m365");
         latest.mail_slots.remove(&slot);
         assert!(!test_settings_match(&tested, &latest, kind));
-        assert!(apply_sign_in(&mut latest, kind, &with).is_err());
+        assert!(apply_sign_in(&mut latest, kind, 0, &with).is_err());
         merge_settings(&mut latest, &dashboard.base, &dashboard.draft);
         assert!(!kind.exists(&latest));
 
@@ -2675,6 +2920,252 @@ mod tests {
         assert!(kind.exists(&settings_for_save(&base, &draft, Page::Widgets, false)));
     }
 
+    fn account(name: &str) -> config::M365Cfg {
+        config::M365Cfg {
+            client_id: "0b1e6f2a-4c3d-4e5f-8a9b-0c1d2e3f4a5b".into(),
+            account: name.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_second_microsoft_account_is_kept_apart_from_the_first() {
+        let mut base = Config::default();
+        let (mail, calendar) = (Kind::Mail(0), Kind::Calendar(0));
+        let second = Kind::Mail(base.add_mail_slot().unwrap());
+        for kind in [mail, calendar] {
+            apply_sign_in(&mut base, kind, 0, &account("a@example.com")).unwrap();
+        }
+
+        // "Use another account" on the second Mail pill, saved before signing in.
+        let mut draft = base.clone();
+        let id = draft.add_m365_account(0, &base).unwrap();
+        assert_eq!(draft.m365_for(id).unwrap().client_id, base.m365.client_id);
+        assert!(!draft.m365_for(id).unwrap().signed_in());
+        draft.mail_for_mut(1).unwrap().provider = "m365".into();
+        set_m365_id(&mut draft, second, id);
+        let mut latest = base.clone();
+        merge_settings(
+            &mut latest,
+            &base,
+            &settings_for_save(&base, &draft, Page::Mail, false),
+        );
+        assert_eq!(m365_id(&latest, second), id);
+        assert!(!latest.m365_account(id).cfg.signed_in());
+        assert_eq!(latest.m365.account, "a@example.com");
+
+        let with = account("b@example.com");
+        assert_eq!(sign_in_target(&latest, id, &with), id);
+        apply_sign_in(&mut latest, second, id, &with).unwrap();
+        assert_eq!(latest.m365_account(id).cfg.account, "b@example.com");
+        assert_eq!(latest.m365.account, "a@example.com");
+        assert_eq!(
+            also_using(&latest, mail, 0),
+            [calendar.display_name(&latest)]
+        );
+        assert!(also_using(&latest, second, id).is_empty());
+        assert_eq!(
+            source_summary(&latest, second).unwrap(),
+            "Microsoft 365 · b@example.com"
+        );
+        assert!(test_settings_match(&latest, &latest, second));
+        let mut other = latest.clone();
+        other.m365.account = "c@example.com".into();
+        assert!(test_settings_match(&latest, &other, second));
+        assert!(!test_settings_match(&latest, &other, mail));
+
+        // Signing out touches one account; the pill keeps its place in it.
+        apply_sign_out(&mut latest, id);
+        assert_eq!(latest.m365.account, "a@example.com");
+        assert!(!latest.m365_account(id).cfg.signed_in());
+        assert_eq!(m365_id(&latest, second), id);
+    }
+
+    #[test]
+    fn signing_in_again_reuses_the_account_and_unused_ones_go_away() {
+        let mut c = Config::default();
+        let second = Kind::Mail(c.add_mail_slot().unwrap());
+        apply_sign_in(&mut c, Kind::Mail(0), 0, &account("a@example.com")).unwrap();
+        let id = c.add_m365_account(0, &c.clone()).unwrap();
+        c.mail_for_mut(1).unwrap().provider = "m365".into();
+        set_m365_id(&mut c, second, id);
+
+        // The same person again: the pill joins the first account.
+        let with = account("a@example.com");
+        let target = sign_in_target(&c, id, &with);
+        assert_eq!(target, 0);
+        apply_sign_in(&mut c, second, target, &with).unwrap();
+        assert_eq!(m365_id(&c, second), 0);
+        assert!(c.m365_accounts.is_empty());
+
+        // A signed-in account outlives its last pill, so it can be signed out.
+        let id = c.add_m365_account(0, &c.clone()).unwrap();
+        apply_sign_in(&mut c, second, id, &account("b@example.com")).unwrap();
+        let base = c.clone();
+        let mut draft = c.clone();
+        draft.mail_slots.clear();
+        merge_settings(&mut c, &base, &draft);
+        assert!(c.mail_slots.is_empty());
+        assert!(c.m365_account(id).cfg.signed_in());
+        apply_sign_out(&mut c, id);
+        assert!(c.m365_accounts.is_empty());
+    }
+
+    #[test]
+    fn saving_one_page_keeps_a_new_account_on_the_other() {
+        let mut base = Config::default();
+        base.set_m365(0, account("a@example.com"));
+        let mut draft = base.clone();
+        draft.mail.name = "Work".into();
+        draft.calendar.provider = "m365".into();
+        let id = draft.add_m365_account(0, &base).unwrap();
+        draft.calendar.m365_account = id;
+        draft.m365_for_mut(id).unwrap().tenant = "example.org".into();
+
+        let mut saved = base.clone();
+        merge_settings(
+            &mut saved,
+            &base,
+            &settings_for_save(&base, &draft, Page::Mail, false),
+        );
+        assert_eq!(saved.mail.name, "Work");
+        assert!(saved.m365_accounts.is_empty(), "nothing saved uses it");
+        take_saved_accounts(&mut base, &mut draft, &saved);
+        assert!(base.m365_accounts.is_empty());
+        assert_eq!(draft.m365_for(id).unwrap().tenant, "example.org");
+    }
+
+    /// The centre of the topmost text reading exactly `wanted`.
+    fn text_at(output: &egui::FullOutput, wanted: &str) -> egui::Pos2 {
+        fn find(shape: &egui::Shape, wanted: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == wanted => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().rev().find_map(|s| find(s, wanted)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|s| find(&s.shape, wanted))
+            .unwrap_or_else(|| panic!("no text {wanted:?} on the page"))
+    }
+
+    /// Draws the Mail page, and clicks each text in turn.
+    fn click_through(dashboard: &mut Dashboard, texts: &[&str]) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        style::configure(&ctx);
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(820.0, 1400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| dashboard.connection(ui, true),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        frame(vec![]);
+        let mut output = frame(vec![]);
+        for text in texts {
+            let pos = text_at(&output, text);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            frame(vec![button(true)]);
+            frame(vec![button(false)]);
+            frame(vec![]);
+            output = frame(vec![]);
+        }
+        output
+    }
+
+    #[test]
+    fn accounts_can_be_added_and_switched_with_the_mouse() {
+        let mut dashboard = fixture();
+        for c in [&mut dashboard.base, &mut dashboard.draft] {
+            c.set_m365(0, account("a@example.com"));
+            c.mail.provider = "m365".into();
+        }
+        let output = click_through(&mut dashboard, &["+ Use another account"]);
+        assert_eq!(m365_id(&dashboard.draft, Kind::Mail(0)), 1);
+        text_at(&output, "Sign in with browser");
+
+        // Back to the first account: the empty one is dropped.
+        let output = click_through(&mut dashboard, &["New account", "a@example.com"]);
+        assert_eq!(m365_id(&dashboard.draft, Kind::Mail(0)), 0);
+        assert!(dashboard.draft.m365_accounts.is_empty());
+        text_at(&output, "Signed in as a@example.com.");
+    }
+
+    #[test]
+    fn a_number_a_saved_pill_points_to_is_not_reused() {
+        let mut base = Config::default();
+        base.set_m365(0, account("a@example.com"));
+        let slot = base.add_mail_slot().unwrap();
+        base.set_m365(1, account(""));
+        let settings = base.mail_for_mut(slot).unwrap();
+        settings.provider = "m365".into();
+        settings.m365_account = 1;
+
+        // Moved to the first account, but that change is not saved yet.
+        let mut draft = base.clone();
+        draft.mail_for_mut(slot).unwrap().m365_account = 0;
+        draft.prune_m365();
+        assert!(draft.m365_accounts.is_empty());
+        assert_eq!(draft.add_m365_account(0, &base), Some(2));
+    }
+
+    #[test]
+    fn saving_never_changes_who_is_signed_in() {
+        let mut base = Config::default();
+        base.mail.provider = "m365".into();
+        let mut draft = base.clone();
+        draft.m365.client_id = "edited before signing in".into();
+        let mut latest = base.clone();
+        merge_settings(&mut latest, &base, &draft);
+        assert_eq!(latest.m365.client_id, "edited before signing in");
+        // Signed in meanwhile: the sign-in's own app id stands.
+        let mut latest = base.clone();
+        latest.m365 = account("a@example.com");
+        merge_settings(&mut latest, &base, &draft);
+        assert_eq!(latest.m365, account("a@example.com"));
+    }
+
+    #[test]
+    fn each_microsoft_pill_needs_its_own_account_set_up() {
+        let mut c = Config::default();
+        c.mail.provider = "m365".into();
+        c.m365 = account("a@example.com");
+        assert!(validate(&c).is_ok());
+        c.calendar.provider = "m365".into();
+        c.calendar.m365_account = 3;
+        assert!(validate(&c).is_err(), "account 3 does not exist");
+        c.set_m365(3, account(""));
+        assert!(validate(&c).is_ok());
+    }
+
+    #[test]
+    fn tabs_show_short_names() {
+        assert_eq!(shorten(" Work "), "Work");
+        assert_eq!(
+            shorten("Blåbærsyltetøy på hyttetur"),
+            "Blåbærsyltetøy på hytte…"
+        );
+    }
+
     #[test]
     fn mail_and_calendar_pages_fit_with_four_slots() {
         let mut dashboard = fixture();
@@ -2684,6 +3175,10 @@ mod tests {
         }
         dashboard.mail_slot = 3;
         dashboard.calendar_slot = 3;
+        dashboard.draft.mail_for_mut(1).unwrap().name = "A very long name ".repeat(9);
+        dashboard.draft.m365 = account("first.person.with.a.long.name@example.com");
+        dashboard.draft.mail_for_mut(3).unwrap().provider = "m365".into();
+        dashboard.draft.mail_for_mut(2).unwrap().provider = "m365".into();
         for language in [
             crate::i18n::Language::English,
             crate::i18n::Language::Norwegian,

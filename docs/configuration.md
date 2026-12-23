@@ -68,6 +68,10 @@ visibility, theme and double-click action). An optional `name` in each pill's
 settings overrides its display name. Removing an extra pill leaves other
 slot numbers unchanged. Slot key `"1"` corresponds to `mail-2` or `calendar-2`.
 
+Microsoft 365 accounts after the first are in `m365_accounts`, and
+`m365_account` in a pill's settings says which one it reads. See
+[Microsoft 365](microsoft-365.md#settings).
+
 ## Next Departure pills
 
 Pill 1 uses `departures` and `departures_widget` as before. `departures` has a

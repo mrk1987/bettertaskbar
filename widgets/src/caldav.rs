@@ -35,7 +35,7 @@ pub struct Fetched {
 }
 
 /// Fetch from whichever source the calendar is set to: CalDAV or Microsoft 365.
-pub fn fetch_from(cfg: &CalendarCfg, m365: &crate::config::M365Cfg) -> Result<Fetched, String> {
+pub fn fetch_from(cfg: &CalendarCfg, m365: &crate::m365::Account) -> Result<Fetched, String> {
     if !crate::m365::is_m365(&cfg.provider) {
         return fetch(cfg);
     }

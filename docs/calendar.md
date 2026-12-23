@@ -90,13 +90,19 @@ the server's answer. The same message goes to
 - `… recurrence rules not understood` in the log: those events count once, at
   their first start, instead of repeating.
 
-## Several pills
+## Another calendar
 
-Choose **Add widget** on **Widgets**, or use **+** on the **Calendar** page.
-Up to four pills can coexist, each with its own source, name and position.
-Adding saves and enables the pill immediately. Use the numbered buttons to
-switch between pills. Removing an extra pill takes effect when you choose
-**Save changes**. Microsoft 365 pills share one sign-in.
+1. Choose **+ Add calendar** on the **Calendar** page, or **Add widget** on
+   **Widgets**. A new pill appears on the taskbar and its settings open.
+2. Choose its **Source** and fill in the login. Give it a **Name** to tell the
+   pills apart.
+3. Choose **Save changes**. A Microsoft 365 sign-in is saved at once.
+
+Up to four pills can coexist, each with its own source, account, name and
+position. The row of names at the top of the page switches between them.
+**Remove this pill** takes effect when you choose **Save changes**. Two
+Microsoft 365 accounts work too, see
+[More than one account](microsoft-365.md#more-than-one-account).
 
 Use `--check=calendar-2` to check the second pill. The first pill still uses
 `--check=calendar`.

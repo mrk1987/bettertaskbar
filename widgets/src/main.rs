@@ -320,7 +320,8 @@ fn check(what: &str) -> i32 {
     let outcome = match what {
         _ if matches!(kind, Some(app::Kind::Calendar(_))) => {
             let Some(app::Kind::Calendar(slot)) = kind else { unreachable!() };
-            caldav::fetch_from(cfg.calendar_for(slot).unwrap(), &cfg.m365).map(|f| {
+            let calendar = cfg.calendar_for(slot).unwrap();
+            caldav::fetch_from(calendar, &cfg.m365_account(calendar.m365_account)).map(|f| {
             format!(
                 "{} calendars, {} events in the next 14 days, {} unreadable recurrence rules
 {}
@@ -335,7 +336,8 @@ fn check(what: &str) -> i32 {
         },
         _ if matches!(kind, Some(app::Kind::Mail(_))) => {
             let Some(app::Kind::Mail(slot)) = kind else { unreachable!() };
-            widgets::mail::fetch_unread(cfg.mail_for(slot).unwrap(), &cfg.m365).map(|u| {
+            let mail = cfg.mail_for(slot).unwrap();
+            widgets::mail::fetch_unread(mail, &cfg.m365_account(mail.m365_account)).map(|u| {
             format!(
                 "{} unread
 {}",

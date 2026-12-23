@@ -10,14 +10,15 @@
 //! fallback, because many organisations block it with Conditional Access.
 //!
 //! The refresh token that comes back is encrypted for the current Windows
-//! user with DPAPI and kept in
-//! `%APPDATA%\BetterTaskbar\m365-token.bin`. `widgets.json` holds only the
-//! application id, the tenant and the signed-in account's name.
+//! user with DPAPI and kept in `%APPDATA%\BetterTaskbar\m365-token.bin`, or
+//! `m365-token-<n>.bin` for the accounts after the first. `widgets.json` holds
+//! only the application id, the tenant and the signed-in account's name.
 //!
 //! Each process (dashboard, Mail pill, Calendar pill) redeems the refresh token
 //! for its own short-lived access token and keeps that in memory only. Tokens
 //! never appear in errors or in the log.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -43,6 +44,25 @@ const NOT_SIGNED_IN: &str =
     "not signed in to Microsoft 365, sign in on the Mail or Calendar page of the dashboard";
 const SIGN_IN_EXPIRED: &str =
     "Microsoft 365 sign-in expired or was revoked, sign in again in the dashboard";
+
+/// One of the accounts in the settings. Its number picks the token file, so
+/// signing out of one account leaves the others alone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Account {
+    pub id: u8,
+    pub cfg: M365Cfg,
+}
+
+/// Whether both name the same person, signed in through the same app. Only
+/// an address tells: two people can share a display name, and must not end up
+/// in one account.
+pub fn same_sign_in(a: &M365Cfg, b: &M365Cfg) -> bool {
+    let person = |c: &M365Cfg| {
+        let (client_id, tenant, account) = key(c);
+        (client_id, tenant, account.to_lowercase())
+    };
+    a.signed_in() && a.account.contains('@') && person(a) == person(b)
+}
 
 pub fn is_m365(provider: &str) -> bool {
     provider.trim().eq_ignore_ascii_case(PROVIDER)
@@ -230,10 +250,15 @@ impl CompletedSignIn {
         &self.stored.account
     }
 
-    pub fn save(self, write_settings: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    /// Save as account `id`, together with the settings that name it.
+    pub fn save(
+        self,
+        id: u8,
+        write_settings: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let mut cache = ACCESS.lock().unwrap();
-        store::save(&self.stored, write_settings)?;
-        *cache = Some(self.access);
+        store::save(id, &self.stored, write_settings)?;
+        cache.insert(id, self.access);
         Ok(())
     }
 }
@@ -510,16 +535,17 @@ fn pkce_challenge(verifier: &str) -> Result<String, String> {
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest))
 }
 
-/// Forget the stored refresh token and this process's access token.
-pub fn sign_out() -> Result<(), String> {
+/// Forget account `id`'s stored refresh token and this process's access token.
+pub fn sign_out(id: u8) -> Result<(), String> {
     let mut access = ACCESS.lock().unwrap();
-    store::delete()?;
-    *access = None;
+    store::delete(id)?;
+    access.remove(&id);
     Ok(())
 }
 
-/// The account name from an ID token. Only for display: the token comes
-/// straight from Microsoft over TLS, and nothing is decided on it.
+/// The account name from an ID token, which comes straight from Microsoft
+/// over TLS. For display, and to recognise an account that is already signed
+/// in (see `same_sign_in`). It never gives access to anything.
 fn account_from_id_token(jwt: &str) -> Option<String> {
     let payload = jwt.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -569,7 +595,8 @@ struct Cached {
     until: Instant,
 }
 
-static ACCESS: Mutex<Option<Cached>> = Mutex::new(None);
+/// Access tokens by account number.
+static ACCESS: Mutex<BTreeMap<u8, Cached>> = Mutex::new(BTreeMap::new());
 /// Held across load + redeem + save in [`access_token`], so two threads
 /// never redeem the same rotating refresh token at once.
 static REFRESH: Mutex<()> = Mutex::new(());
@@ -595,10 +622,13 @@ fn cached_access(cfg: &M365Cfg, token: String, expires_in: Option<u64>) -> Cache
     }
 }
 
-fn forget(cfg: &M365Cfg) {
+fn forget(account: &Account) {
     let mut access = ACCESS.lock().unwrap();
-    if access.as_ref().is_some_and(|c| c.key == key(cfg)) {
-        *access = None;
+    if access
+        .get(&account.id)
+        .is_some_and(|c| c.key == key(&account.cfg))
+    {
+        access.remove(&account.id);
     }
 }
 
@@ -611,19 +641,20 @@ fn forget(cfg: &M365Cfg) {
 /// invalidate each other. If another process rotated the token first and
 /// this one gets `invalid_grant`, the stored token is reloaded and the
 /// refresh retried once before giving up.
-fn access_token(cfg: &M365Cfg) -> Result<String, String> {
+fn access_token(account: &Account) -> Result<String, String> {
+    let Account { id, cfg } = account;
     ensure_valid(cfg)?;
-    if let Some(cached) = cached_token(cfg) {
+    if let Some(cached) = cached_token(account) {
         return Ok(cached);
     }
     let _refresh = REFRESH.lock().unwrap();
     // Another thread may have refreshed while this one waited.
-    if let Some(cached) = cached_token(cfg) {
+    if let Some(cached) = cached_token(account) {
         return Ok(cached);
     }
     let mut first: Option<Stored> = None;
     for attempt in 0..2 {
-        let stored = store::load()?
+        let stored = store::load(*id)?
             .filter(|s| s.matches(cfg))
             .ok_or_else(|| NOT_SIGNED_IN.to_owned())?;
         if attempt == 1
@@ -639,12 +670,12 @@ fn access_token(cfg: &M365Cfg) -> Result<String, String> {
         match reply.access_token {
             Some(access) if status == 200 => {
                 let mut cache = ACCESS.lock().unwrap();
-                match store::replace(cfg, &stored, reply.refresh_token.as_deref()) {
+                match store::replace(account, &stored, reply.refresh_token.as_deref()) {
                     Ok(false) => return Err(NOT_SIGNED_IN.into()),
                     Ok(true) => {}
                     Err(e) => crate::log::line("m365", &e),
                 }
-                *cache = Some(cached_access(cfg, access.clone(), reply.expires_in));
+                cache.insert(*id, cached_access(cfg, access.clone(), reply.expires_in));
                 return Ok(access);
             }
             _ if reply.error.as_deref() == Some("invalid_grant") => {
@@ -666,9 +697,9 @@ fn access_token(cfg: &M365Cfg) -> Result<String, String> {
     Err(SIGN_IN_EXPIRED.into())
 }
 
-fn cached_token(cfg: &M365Cfg) -> Option<String> {
-    ACCESS.lock().unwrap().as_ref().and_then(|cached| {
-        (cached.key == key(cfg) && cached.until > Instant::now() + Duration::from_secs(60))
+fn cached_token(account: &Account) -> Option<String> {
+    ACCESS.lock().unwrap().get(&account.id).and_then(|cached| {
+        (cached.key == key(&account.cfg) && cached.until > Instant::now() + Duration::from_secs(60))
             .then(|| cached.token.clone())
     })
 }
@@ -709,9 +740,9 @@ fn post_form(url: &str, form: &[(&str, &str)]) -> Result<(u16, String), String> 
 
 // ---------------------------------------------------------------- Graph
 
-fn graph(cfg: &M365Cfg, what: &str, url: &str, prefer: Option<&str>) -> Result<Value, String> {
+fn graph(account: &Account, what: &str, url: &str, prefer: Option<&str>) -> Result<Value, String> {
     for attempt in 0..2 {
-        let token = access_token(cfg)?;
+        let token = access_token(account)?;
         let mut request = crate::http::api_agent()
             .get(url)
             .header("Authorization", format!("Bearer {token}"))
@@ -739,7 +770,7 @@ fn graph(cfg: &M365Cfg, what: &str, url: &str, prefer: Option<&str>) -> Result<V
                     .map_err(|e| format!("{what}: unreadable reply: {e}"))
             }
             // A token revoked or expired early: get a new one, once.
-            401 if attempt == 0 => forget(cfg),
+            401 if attempt == 0 => forget(account),
             _ => return Err(graph_error(what, status, &body)),
         }
     }
@@ -796,9 +827,9 @@ fn query(pairs: &[(&str, &str)]) -> String {
 // ---------------------------------------------------------------- mail
 
 /// Unread mail in the inbox: the count, and the newest subjects.
-pub fn unread(cfg: &M365Cfg) -> Result<Unread, String> {
+pub fn unread(account: &Account) -> Result<Unread, String> {
     let folder = graph(
-        cfg,
+        account,
         "inbox",
         &graph_url("me/mailFolders/inbox", &[("$select", "unreadItemCount")]),
         None,
@@ -812,7 +843,7 @@ pub fn unread(cfg: &M365Cfg) -> Result<Unread, String> {
     }
     // Graph wants an $orderby property to lead the $filter too.
     let messages = graph(
-        cfg,
+        account,
         "unread mail",
         &graph_url(
             "me/mailFolders/inbox/messages",
@@ -871,7 +902,7 @@ fn parse_unread(count: usize, messages: &Value) -> Result<Unread, String> {
 /// Timed events in the default calendar that overlap `from`..`until`, sorted
 /// by start. All-day and cancelled events are left out, as with CalDAV.
 pub fn events(
-    cfg: &M365Cfg,
+    account: &Account,
     from: DateTime<Local>,
     until: DateTime<Local>,
 ) -> Result<Vec<Event>, String> {
@@ -892,7 +923,7 @@ pub fn events(
     );
     let mut all = Vec::new();
     for _ in 0..MAX_PAGES {
-        let page = graph(cfg, "calendar", &url, Some("outlook.timezone=\"UTC\""))?;
+        let page = graph(account, "calendar", &url, Some("outlook.timezone=\"UTC\""))?;
         let (mut events, next) = parse_events(&page)?;
         all.append(&mut events);
         // The token goes only to Graph itself.
@@ -999,15 +1030,21 @@ mod store {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    fn path() -> PathBuf {
-        crate::config::dir().join("m365-token.bin")
+    /// Each account has its own file. The first keeps the name from when
+    /// there was only one.
+    fn path(id: u8) -> PathBuf {
+        crate::config::dir().join(match id {
+            0 => "m365-token.bin".to_owned(),
+            _ => format!("m365-token-{id}.bin"),
+        })
     }
 
     pub fn save(
+        id: u8,
         stored: &Stored,
         write_settings: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
-        save_with_settings(&path(), stored, write_settings)
+        save_with_settings(&path(id), stored, write_settings)
     }
 
     fn save_with_settings(
@@ -1092,11 +1129,11 @@ mod store {
     /// finishes after a sign-out or a new sign-in must not bring the old
     /// account back.
     pub fn replace(
-        cfg: &super::M365Cfg,
+        account: &super::Account,
         old: &Stored,
         refresh: Option<&str>,
     ) -> Result<bool, String> {
-        replace_at(&path(), cfg, old, refresh)
+        replace_at(&path(account.id), &account.cfg, old, refresh)
     }
 
     fn replace_at(
@@ -1118,8 +1155,8 @@ mod store {
         Ok(true)
     }
 
-    pub fn load() -> Result<Option<Stored>, String> {
-        load_at(&path())
+    pub fn load(id: u8) -> Result<Option<Stored>, String> {
+        load_at(&path(id))
     }
 
     fn load_at(path: &Path) -> Result<Option<Stored>, String> {
@@ -1195,8 +1232,20 @@ mod store {
         result.unwrap();
     }
 
-    pub fn delete() -> Result<(), String> {
-        let path = path();
+    #[test]
+    fn every_account_has_its_own_token_file() {
+        assert!(path(0).ends_with("m365-token.bin"));
+        let mut names: Vec<_> = (0..crate::config::M365_ACCOUNTS)
+            .flat_map(|id| [path(id), path(id).with_extension("lock")])
+            .collect();
+        names.sort();
+        let count = names.len();
+        names.dedup();
+        assert_eq!(names.len(), count);
+    }
+
+    pub fn delete(id: u8) -> Result<(), String> {
+        let path = path(id);
         let _lock = lock(&path)?;
         match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -1511,14 +1560,57 @@ mod tests {
             assert!(!stored.matches(&other), "{other:?}");
         }
         // A cached access token follows the same key.
-        *ACCESS.lock().unwrap() = Some(cached_access(&cfg, "t".into(), Some(3600)));
-        assert_ne!(
-            ACCESS.lock().unwrap().as_ref().unwrap().key,
-            key(&M365Cfg {
+        let first = Account {
+            id: 200,
+            cfg: cfg.clone(),
+        };
+        let second = Account {
+            id: 201,
+            cfg: M365Cfg {
                 account: "b@example.com".into(),
                 ..cfg.clone()
-            })
-        );
+            },
+        };
+        for (account, token) in [(&first, "a"), (&second, "b")] {
+            ACCESS.lock().unwrap().insert(
+                account.id,
+                cached_access(&account.cfg, token.into(), Some(3600)),
+            );
+        }
+        assert_eq!(cached_token(&first).as_deref(), Some("a"));
+        assert_eq!(cached_token(&second).as_deref(), Some("b"));
+        let switched = Account {
+            id: first.id,
+            cfg: second.cfg.clone(),
+        };
+        assert_eq!(cached_token(&switched), None);
+        forget(&switched);
+        assert!(cached_token(&first).is_some(), "not this account's token");
+        forget(&first);
+        assert_eq!(cached_token(&first), None);
+        assert!(cached_token(&second).is_some());
+        forget(&second);
+
+        assert!(same_sign_in(
+            &cfg,
+            &M365Cfg {
+                tenant: " organizations ".into(),
+                ..cfg.clone()
+            }
+        ));
+        assert!(!same_sign_in(&cfg, &second.cfg));
+        let named = |name: &str| M365Cfg {
+            account: name.into(),
+            ..cfg.clone()
+        };
+        assert!(same_sign_in(
+            &named("Kari@Example.com"),
+            &named("kari@example.com")
+        ));
+        for name in ["Kari", "Microsoft 365"] {
+            assert!(!same_sign_in(&named(name), &named(name)), "{name}");
+        }
+        assert!(!same_sign_in(&M365Cfg::default(), &M365Cfg::default()));
     }
 
     #[test]
@@ -1629,7 +1721,9 @@ mod tests {
             tenant: "organizations".into(),
             account: "x".into(),
         };
-        assert!(unread(&cfg).unwrap_err().contains("GUID"));
         assert!(start_sign_in(&cfg).is_err());
+        assert!(unread(&Account { id: 0, cfg })
+            .unwrap_err()
+            .contains("GUID"));
     }
 }

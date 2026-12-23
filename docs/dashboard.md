@@ -28,8 +28,9 @@ read-only IMAP commands; calendar checks list upcoming events.
 
 Use **Add widget** on **Widgets** to add Mail, Calendar or Next Departure.
 The new pill is saved and shown immediately and its settings page opens.
-The numbered row on each of those pages also switches between pills and adds
-one with **+**. Mail and Calendar support four pills each, Next Departure six.
+The row of names on each of those pages switches between pills, and
+**+ Add mail account**, **+ Add calendar** or **+ Add departure** beside it adds
+one. Mail and Calendar support four pills each, Next Departure six.
 **Remove this pill** is available for extra pills. **Save changes** commits the
 removal and **Discard edits** restores the pill before it is saved.
 
