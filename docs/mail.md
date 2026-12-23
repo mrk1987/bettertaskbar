@@ -9,6 +9,9 @@ the second line says what failed.
 
 ## Configure
 
+For a Microsoft 365 mailbox, set **Source** to **Microsoft 365** and sign in;
+see [Microsoft 365](microsoft-365.md). The rest of this section is about IMAP.
+
 Open **Mail** in the dashboard to enter and test the connection settings.
 Choose **Save changes** to apply them. The settings below can also be edited
 in `widgets.json`.

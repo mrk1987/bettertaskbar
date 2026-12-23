@@ -206,6 +206,8 @@ fn graphql(query: &str) -> Result<Value, String> {
         .map_err(|e| format!("Entur: {e}"))?;
     let value: Value = response
         .body_mut()
+        .with_config()
+        .limit(8 * 1024 * 1024)
         .read_json()
         .map_err(|e| format!("Entur: unreadable reply: {e}"))?;
     if let Some(message) = value["errors"][0]["message"].as_str() {
@@ -235,6 +237,8 @@ pub fn search_stops(query: &str) -> Result<Vec<Stop>, String> {
         .map_err(|e| trf("Stop search failed: {error}", &[("error", &e)]))?;
     let json: Value = response
         .body_mut()
+        .with_config()
+        .limit(8 * 1024 * 1024)
         .read_json()
         .map_err(|e| trf("Cannot read stop search results: {error}", &[("error", &e)]))?;
     Ok(parse_stops(&json))
@@ -349,16 +353,20 @@ pub fn parse_departures(json: &Value, cfg: &DeparturesCfg, now: DateTime<Utc>) -
     out
 }
 
-/// Stops the journey visits from `stop` on, as (lat, lon).
+/// Stops the journey visits from `stop` on, as (lat, lon). Empty when the
+/// journey does not list `stop`: guessing the first quay would measure
+/// road situations along the wrong part of the journey.
 fn route_from(json: &Value, stop: &str) -> Vec<(f64, f64)> {
     let quays = json["data"]["serviceJourney"]["quays"]
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let start = quays
+    let Some(start) = quays
         .iter()
         .position(|q| q["stopPlace"]["id"].as_str() == Some(stop))
-        .unwrap_or(0);
+    else {
+        return Vec::new();
+    };
     quays
         .iter()
         .skip(start)
@@ -429,38 +437,54 @@ fn distance(route: &[(f64, f64)], shape: &[(f64, f64)]) -> f64 {
 }
 
 /// GeoJSON coordinates (lon, lat, nested to any depth) as polylines of (lat, lon).
+/// Nesting is capped: real geometries go at most four arrays deep, and a
+/// hostile one must not overflow the poll thread's stack.
+const MAX_GEOMETRY_DEPTH: usize = 8;
+
 fn shapes(geometry: &Value) -> Vec<Vec<(f64, f64)>> {
-    fn walk(v: &Value, out: &mut Vec<Vec<(f64, f64)>>) {
-        let Some(items) = v.as_array() else { return };
-        if let (Some(lon), Some(lat)) = (
-            items.first().and_then(Value::as_f64),
-            items.get(1).and_then(Value::as_f64),
-        ) {
-            out.push(vec![(lat, lon)]);
-            return;
-        }
-        if items.iter().all(|i| i[0].is_number()) && !items.is_empty() {
-            out.push(
-                items
-                    .iter()
-                    .filter_map(|p| Some((p[1].as_f64()?, p[0].as_f64()?)))
-                    .collect(),
-            );
-            return;
-        }
-        for i in items {
-            walk(i, out);
-        }
-    }
     let mut out = Vec::new();
+    shapes_into(geometry, &mut out, 0);
+    out
+}
+
+/// Walk one geometry's coordinates into polylines, capping nesting depth.
+fn walk(v: &Value, out: &mut Vec<Vec<(f64, f64)>>, depth: usize) {
+    if depth > MAX_GEOMETRY_DEPTH {
+        return;
+    }
+    let Some(items) = v.as_array() else { return };
+    if let (Some(lon), Some(lat)) = (
+        items.first().and_then(Value::as_f64),
+        items.get(1).and_then(Value::as_f64),
+    ) {
+        out.push(vec![(lat, lon)]);
+        return;
+    }
+    if items.iter().all(|i| i[0].is_number()) && !items.is_empty() {
+        out.push(
+            items
+                .iter()
+                .filter_map(|p| Some((p[1].as_f64()?, p[0].as_f64()?)))
+                .collect(),
+        );
+        return;
+    }
+    for i in items {
+        walk(i, out, depth + 1);
+    }
+}
+
+fn shapes_into(geometry: &Value, out: &mut Vec<Vec<(f64, f64)>>, depth: usize) {
+    if depth > MAX_GEOMETRY_DEPTH {
+        return;
+    }
     if geometry["type"] == "GeometryCollection" {
         for g in geometry["geometries"].as_array().into_iter().flatten() {
-            out.extend(shapes(g));
+            shapes_into(g, out, depth + 1);
         }
     } else {
-        walk(&geometry["coordinates"], &mut out);
+        walk(&geometry["coordinates"], out, depth);
     }
-    out
 }
 
 /// How much one road situation slows traffic, from its DATEX type and severity.
@@ -601,7 +625,11 @@ fn road_for(dep: &Departure, stop: &str, radius: f64) -> Result<RoadReading, Str
         fetch_road(&route_from(&json, stop), radius)
     })();
     let at = Instant::now();
-    *ROAD_CACHE.lock().unwrap() = Some((key, at, result.clone()));
+    // Failures are not cached: one transient Vegvesen error must not
+    // suppress retries for the whole TTL.
+    if result.is_ok() {
+        *ROAD_CACHE.lock().unwrap() = Some((key, at, result.clone()));
+    }
     result.map(|r| reading(r, at))
 }
 
@@ -1271,6 +1299,8 @@ mod tests {
             route_from(&journey, "NSR:StopPlace:1"),
             vec![(2.0, 2.0), (3.0, 3.0)]
         );
+        // A stop the journey does not list gives no route, not the start.
+        assert!(route_from(&journey, "NSR:StopPlace:missing").is_empty());
     }
 
     #[test]

@@ -26,8 +26,8 @@ probably earn a spot on yours too.
 | Widget | Shows | Double-click |
 | --- | --- | --- |
 | [Weather](docs/weather.md) | Yr symbol, the next 24 hours' high and low, and when rain, sleet or snow starts (`Rain 40m`, `Dry 6h`) | Opens the forecast on yr.no |
-| [Calendar](docs/calendar.md) | What is on now and what is next, from any CalDAV server | Opens Proton Calendar |
-| [Mail](docs/mail.md) | Unread count and the newest unread subjects, one at a time | Opens Proton Mail |
+| [Calendar](docs/calendar.md) | What is on now and what is next, from any CalDAV server or Microsoft 365 | Opens Proton Calendar or Outlook |
+| [Mail](docs/mail.md) | Unread count and the newest unread subjects, one at a time, from IMAP or Microsoft 365 | Opens Proton Mail or Outlook |
 | [Now Playing](docs/now-playing.md) | Track and artist from Windows' media controls, with play/pause and next-track buttons | Brings up the player |
 | [Next Departure](docs/departures.md) | The next bus, tram, metro, train or boat from a saved stop (`31 · 6 min`), and a None / Low / Medium / High traffic level for its route. Norway only, from Entur | Reads departures again |
 | [News](docs/news.md) | Headlines in turn, with source and age, from built-in Norwegian, international and tech feeds or your own | Opens the headline on screen |
@@ -35,7 +35,8 @@ probably earn a spot on yours too.
 
 Weather, Calendar and Mail are on from the start. Weather needs nothing set
 up. Calendar and Mail need an account: they were built for Proton through
-iOxide and Proton Mail Bridge, but any CalDAV or IMAP server works. The other
+iOxide and Proton Mail Bridge, but any CalDAV or IMAP server works, and so
+does [Microsoft 365](docs/microsoft-365.md) through an Entra ID app registration. The other
 widgets are off until you switch them on under **Widgets** in the dashboard.
 Usage widgets reuse the sign-in of each tool's own app or CLI.
 
@@ -94,7 +95,8 @@ Click the tray icon, or run `bettertaskbar-widgets.exe --dashboard`.
 - **Widgets:** switch each widget on or off, choose where it sits, and edit
   its theme.
 - **Weather:** search for places, keep favorites, or enter coordinates.
-- **Calendar / Mail:** enter CalDAV and IMAP settings and test them.
+- **Calendar / Mail:** enter CalDAV and IMAP settings, or sign in to
+  Microsoft 365, and test them.
 - **Now Playing:** the double-click action; there is nothing else to set.
 - **Next Departure:** find a stop, keep several, and filter by line
   (`81, 87`) and by final destination (`Filipstad, Fornebu`). Choose whether
@@ -122,6 +124,8 @@ Everything is saved in `%APPDATA%\BetterTaskbar\widgets.json`. See the
   when you press its buttons.
 - Mail is opened read-only; nothing is marked as read.
 - Calendar and mail passwords are stored as plain text in `widgets.json`.
+  A Microsoft 365 sign-in is not: its token is DPAPI-encrypted for your
+  Windows user in a separate file.
   Keep that file private. Theme exports never include settings or passwords.
 
 ## Resource use

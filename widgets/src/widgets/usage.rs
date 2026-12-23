@@ -139,7 +139,8 @@ impl UsageWidget {
                 return;
             }
             // Sleep in steps, so a shorter interval chosen in the dashboard
-            // takes effect without waiting out the old one.
+            // takes effect within a second. The shared config is only
+            // re-read once a second, not four times.
             let started = std::time::Instant::now();
             loop {
                 let elapsed = started.elapsed();
@@ -148,7 +149,7 @@ impl UsageWidget {
                 if manual || elapsed >= cfg.lock().unwrap().usage_refresh() {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_secs(1));
             }
             wanted.store(false, std::sync::atomic::Ordering::SeqCst);
         });

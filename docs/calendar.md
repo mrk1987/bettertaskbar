@@ -18,6 +18,9 @@ Cancelled events are left out too.
 
 ## Configure
 
+For a Microsoft 365 calendar, set **Source** to **Microsoft 365** and sign in;
+see [Microsoft 365](microsoft-365.md). The rest of this section is about CalDAV.
+
 Open **Calendar** in the dashboard to enter and test the connection settings.
 Choose **Save changes** to apply them. The settings below can also be edited
 in `widgets.json`.

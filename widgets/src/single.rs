@@ -709,7 +709,9 @@ mod tests {
             (Kind::Weather, Box::new(WeatherWidget::sample())),
             (
                 Kind::Calendar,
-                Box::new(crate::widgets::calendar::CalendarWidget::sample()),
+                Box::new(crate::widgets::calendar::CalendarWidget::sample(
+                    cfg.clone(),
+                )),
             ),
             (
                 Kind::Mail,

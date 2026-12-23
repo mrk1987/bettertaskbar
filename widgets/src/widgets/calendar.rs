@@ -1,4 +1,4 @@
-//! CalDAV next-event pill: Proton Calendar icon + "Now" / "Next" lines.
+//! Next-event pill (CalDAV or Microsoft 365): calendar icon + "Now" / "Next" lines.
 
 use crate::i18n::tr;
 use std::sync::mpsc::{self, Receiver};
@@ -6,29 +6,61 @@ use std::sync::mpsc::{self, Receiver};
 use eframe::egui;
 
 use crate::caldav::Lines;
-use crate::config::{CalendarCfg, Config, SharedConfig};
+use crate::config::{CalendarCfg, Config, M365Cfg, SharedConfig};
 use crate::icons::IconCache;
 use crate::widgets::{Update, Widget};
 
 pub struct CalendarWidget {
     refresh: crate::widgets::RefreshRequest,
-    rx: Receiver<Update<Lines>>,
+    cfg: SharedConfig,
+    rx: Receiver<(Source, Update<Lines>)>,
+    source: Source,
     lines: Option<Lines>,
     /// Shown on the second line instead of "Next" while the server is failing
     /// or the widget is not set up.
     notice: Option<String>,
 }
 
-fn pick(c: &Config) -> (CalendarCfg, u64, bool) {
+#[derive(PartialEq)]
+enum Source {
+    Microsoft365(M365Cfg),
+    Server(String, u16, bool, String, String),
+}
+
+fn source(cfg: &CalendarCfg, m365: &M365Cfg) -> Source {
+    if crate::m365::is_m365(&cfg.provider) {
+        Source::Microsoft365(m365.clone())
+    } else {
+        Source::Server(
+            cfg.host.clone(),
+            cfg.port,
+            cfg.tls,
+            cfg.username.clone(),
+            cfg.path.clone(),
+        )
+    }
+}
+
+fn current_source(cfg: &SharedConfig) -> Source {
+    let cfg = cfg.lock().unwrap();
+    source(&cfg.calendar, &cfg.m365)
+}
+
+fn pick(c: &Config) -> ((CalendarCfg, M365Cfg), u64, bool) {
+    let configured = if crate::m365::is_m365(&c.calendar.provider) {
+        c.m365.signed_in()
+    } else {
+        !c.calendar.username.is_empty()
+    };
     (
-        c.calendar.clone(),
+        (c.calendar.clone(), c.m365.clone()),
         c.calendar.refresh_secs,
-        !c.calendar.username.is_empty(),
+        configured,
     )
 }
 
-fn fetch(cfg: &CalendarCfg) -> Result<(Lines, String), String> {
-    let f = crate::caldav::fetch(cfg)?;
+fn fetch((cfg, m365): &(CalendarCfg, M365Cfg)) -> Result<(Lines, String), String> {
+    let f = crate::caldav::fetch_from(cfg, m365)?;
     let mut summary = format!(
         "{} calendars, {} events in the next 14 days",
         f.calendars, f.events
@@ -45,9 +77,17 @@ fn fetch(cfg: &CalendarCfg) -> Result<(Lines, String), String> {
 impl CalendarWidget {
     pub fn new(cfg: SharedConfig) -> Self {
         let (tx, rx) = mpsc::channel();
-        let refresh = crate::widgets::poll("calendar", cfg, tx, pick, fetch);
+        let refresh = crate::widgets::poll_with(
+            "calendar",
+            cfg.clone(),
+            move |(cfg, m365), update| tx.send((source(cfg, m365), update)).is_ok(),
+            pick,
+            fetch,
+        );
         Self {
             refresh,
+            source: current_source(&cfg),
+            cfg,
             rx,
             lines: None,
             notice: Some(tr("Loading…").into()),
@@ -143,7 +183,16 @@ impl Widget for CalendarWidget {
         .collect()
     }
     fn tick(&mut self) {
-        while let Ok(update) = self.rx.try_recv() {
+        let source = current_source(&self.cfg);
+        if source != self.source {
+            self.source = source;
+            self.lines = None;
+            self.notice = Some(tr("Loading…").into());
+        }
+        while let Ok((source, update)) = self.rx.try_recv() {
+            if source != self.source {
+                continue;
+            }
             match update {
                 Update::Data(lines) => {
                     self.lines = Some(lines);
@@ -153,7 +202,12 @@ impl Widget for CalendarWidget {
                 Update::Failed(reason) => self.notice = Some(reason),
                 Update::Unconfigured => {
                     self.lines = None;
-                    self.notice = Some(tr("Set calendar login in widgets.json").into());
+                    let m365 = crate::m365::is_m365(&self.cfg.lock().unwrap().calendar.provider);
+                    self.notice = Some(if m365 {
+                        tr("Sign in to Microsoft 365 in the dashboard").into()
+                    } else {
+                        tr("Set calendar login in widgets.json").into()
+                    });
                 }
             }
         }
@@ -185,9 +239,11 @@ impl Widget for CalendarWidget {
 impl CalendarWidget {
     /// Fixed sample data for the README banner (`single.rs`, `readme_banner`):
     /// no thread, no network, nothing from the user's own accounts.
-    pub fn sample() -> Self {
+    pub fn sample(cfg: SharedConfig) -> Self {
         Self {
             refresh: Default::default(),
+            source: current_source(&cfg),
+            cfg,
             rx: mpsc::channel().1,
             lines: Some(Lines {
                 now: None,
@@ -195,5 +251,48 @@ impl CalendarWidget {
             }),
             notice: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_change_discards_old_calendar_updates() {
+        let cfg = SharedConfig::default();
+        {
+            let mut cfg = cfg.lock().unwrap();
+            cfg.calendar.provider = "m365".into();
+            cfg.m365.account = "first".into();
+        }
+        let mut widget = CalendarWidget::sample(cfg.clone());
+        let (tx, rx) = mpsc::channel();
+        widget.rx = rx;
+        let data: Lines = Lines {
+            now: Some("old event".into()),
+            next: None,
+        };
+        tx.send((current_source(&cfg), Update::Data(data.clone())))
+            .ok()
+            .unwrap();
+        widget.tick();
+        assert!(widget.lines.is_some());
+        tx.send((current_source(&cfg), Update::Failed("offline".into())))
+            .ok()
+            .unwrap();
+        widget.tick();
+        assert!(widget.lines.is_some());
+
+        tx.send((current_source(&cfg), Update::Data(data)))
+            .ok()
+            .unwrap();
+        cfg.lock().unwrap().m365.account = "second".into();
+        tx.send((current_source(&cfg), Update::Failed("offline".into())))
+            .ok()
+            .unwrap();
+        widget.tick();
+        assert!(widget.lines.is_none());
+        assert_eq!(widget.notice.as_deref(), Some("offline"));
     }
 }

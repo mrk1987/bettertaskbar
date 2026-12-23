@@ -16,6 +16,10 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// Larger literals, or more untagged lines per command, end the session.
 const MAX_LITERAL: usize = 1024 * 1024;
 const MAX_LINES: usize = 10_000;
+/// One response line; a line longer than this ends the session too, so a
+/// server that never sends a newline cannot grow memory without bound.
+const MAX_LINE: usize = 64 * 1024;
+const MAX_SEARCH_LINE: usize = 8 * 1024 * 1024;
 
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
@@ -149,14 +153,21 @@ fn connect(cfg: &MailCfg) -> Result<Stream, String> {
             let mut plain = BufReader::new(tcp);
             greet(&mut plain)?;
             send(plain.get_mut(), "a000 STARTTLS")?;
-            loop {
+            // At most MAX_LINES untagged lines before the tagged OK: a
+            // server that streams forever must not hold the fetch open.
+            let mut answered = false;
+            for _ in 0..MAX_LINES {
                 let line = read_line(&mut plain)?;
                 if let Some(rest) = line.strip_prefix("a000 ") {
                     if !starts_with_ci(rest, "OK") {
                         return Err(format!("server refused STARTTLS: {rest}"));
                     }
+                    answered = true;
                     break;
                 }
+            }
+            if !answered {
+                return Err("the server sent too many lines before answering STARTTLS".to_owned());
             }
             // Nothing may be buffered past the OK, or it would bypass TLS.
             if !plain.buffer().is_empty() {
@@ -207,12 +218,35 @@ fn send(w: &mut impl Write, line: &str) -> Result<(), String> {
 }
 
 fn read_line(s: &mut (impl BufRead + ?Sized)) -> Result<String, String> {
+    read_response_line(s, false)
+}
+
+fn read_response_line(s: &mut (impl BufRead + ?Sized), searching: bool) -> Result<String, String> {
     let mut raw = Vec::new();
-    match s.read_until(b'\n', &mut raw) {
-        Ok(0) => Err("the server closed the connection".to_owned()),
-        Ok(_) => Ok(String::from_utf8_lossy(&raw).trim_end().to_owned()),
-        Err(e) => Err(format!("read failed: {e}")),
+    // Read through a bounded view so an over-long line is cut off at
+    // MAX_LINE + 1 bytes instead of being accumulated first.
+    let mut limited = (&mut *s).take(MAX_LINE as u64 + 1);
+    let n = limited
+        .read_until(b'\n', &mut raw)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if n == 0 {
+        return Err("the server closed the connection".into());
     }
+    if raw.len() > MAX_LINE {
+        if !searching || !raw[..9].eq_ignore_ascii_case(b"* SEARCH ") {
+            return Err("the server sent an over-long line".into());
+        }
+        if !raw.ends_with(b"\n") {
+            (&mut *s)
+                .take((MAX_SEARCH_LINE + 1 - raw.len()) as u64)
+                .read_until(b'\n', &mut raw)
+                .map_err(|e| format!("read failed: {e}"))?;
+        }
+        if raw.len() > MAX_SEARCH_LINE {
+            return Err("the server sent an over-long line".into());
+        }
+    }
+    Ok(String::from_utf8_lossy(&raw).trim_end().to_owned())
 }
 
 #[derive(Debug, Default)]
@@ -229,7 +263,7 @@ fn command(s: &mut Stream, tag: &str, text: &str) -> Result<Response, String> {
     send(s.get_mut(), &format!("{tag} {text}"))?;
     let mut response = Response::default();
     loop {
-        let line = read_line(s)?;
+        let line = read_response_line(s, text == "UID SEARCH UNSEEN")?;
         if let Some(rest) = line.strip_prefix(tag).and_then(|r| r.strip_prefix(' ')) {
             return if starts_with_ci(rest, "OK") {
                 Ok(response)
@@ -410,6 +444,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn long_lines_are_allowed_only_for_search_results() {
+        let search = format!("* SEARCH {}1\r\n", "1 ".repeat(MAX_LINE / 2));
+        assert!(read_response_line(&mut search.as_bytes(), true).is_ok());
+        assert!(read_response_line(&mut search.as_bytes(), false).is_err());
+        let other = format!("* OK {}\r\n", "a".repeat(MAX_LINE));
+        assert!(read_response_line(&mut other.as_bytes(), true).is_err());
+        let too_long = format!("* SEARCH {}1\r\n", "1 ".repeat(MAX_SEARCH_LINE / 2));
+        assert!(read_response_line(&mut too_long.as_bytes(), true).is_err());
+    }
+
+    #[test]
     fn q_word_starting_with_an_encoded_byte() {
         assert_eq!(decode_words("=?UTF-8?Q?=C3=98l_og_mat?="), "Øl og mat");
         assert_eq!(decode_words("=?utf-8?q?Hei=2C_verden?="), "Hei, verden");
@@ -528,6 +573,18 @@ mod tests {
         let mut s = stream("* 1 FETCH (UID 7 BODY[HEADER.FIELDS (FROM SUBJECT)] {15}\r\nSubject: Hi\r\n\r\n)\r\na001 OK done\r\n");
         let r = command(&mut s, "a001", "UID FETCH 7 (...)").unwrap();
         assert_eq!(r.literals, vec!["Subject: Hi\r\n\r\n"]);
+    }
+
+    #[test]
+    fn an_over_long_line_ends_the_session() {
+        let mut s = stream(&format!("a001 OK {}\n", "x".repeat(MAX_LINE)));
+        assert_eq!(
+            read_line(&mut s).unwrap_err(),
+            "the server sent an over-long line"
+        );
+        // A line exactly at the cap still reads.
+        let mut s = stream(&format!("a001 OK {}\n", "x".repeat(MAX_LINE - 9)));
+        assert!(read_line(&mut s).is_ok());
     }
 
     #[test]

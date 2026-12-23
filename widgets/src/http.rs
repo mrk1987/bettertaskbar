@@ -4,27 +4,35 @@ use std::net::IpAddr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-fn build(skip_verification: bool, webdav: bool) -> ureq::Agent {
+fn build(skip_verification: bool, webdav: bool, api: bool) -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .disable_verification(skip_verification)
         .build();
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(if webdav { 90 } else { 30 })))
         .tls_config(tls)
         // PROPFIND / REPORT are not in ureq's built-in method list.
         .allow_non_standard_methods(webdav)
         // WebDAV callers read the status themselves to report it.
-        .http_status_as_error(!webdav)
-        .build()
-        .into()
+        .http_status_as_error(!webdav);
+    let config = if api { config.max_redirects(0) } else { config };
+    config.build().into()
 }
 
 /// Agent for public HTTPS APIs (Yr). Certificates are always verified.
 pub fn agent() -> ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| build(false, false)).clone()
+    AGENT.get_or_init(|| build(false, false, false)).clone()
+}
+
+/// Agent for HTTPS APIs whose error replies carry the details worth showing
+/// (Microsoft sign-in and Graph): the caller reads the status itself.
+/// Certificates are always verified.
+pub fn api_agent() -> ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| build(false, true, true)).clone()
 }
 
 /// Identifies the app to MET Norway and Yr, as their terms of service ask.
@@ -83,7 +91,7 @@ pub fn serve_get(url: &str) -> i32 {
 /// Agent for a CalDAV server. Certificate checks are skipped only for a host on
 /// this machine or a private network, where bridges use self-signed certs.
 pub fn webdav_agent(host: &str) -> ureq::Agent {
-    build(is_private_host(host), true)
+    build(is_private_host(host), true, false)
 }
 
 /// True for `localhost` and for IP literals that are loopback, RFC 1918,
@@ -113,6 +121,13 @@ pub fn is_private_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{is_private_host, may_isolate};
+
+    #[test]
+    fn only_microsoft_api_disables_redirects() {
+        assert_eq!(super::api_agent().config().max_redirects(), 0);
+        assert!(super::agent().config().max_redirects() > 0);
+        assert!(super::webdav_agent("localhost").config().max_redirects() > 0);
+    }
 
     #[test]
     fn only_weather_hosts_are_fetched_in_a_child() {

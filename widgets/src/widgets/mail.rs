@@ -1,4 +1,4 @@
-//! IMAP unread rotator pill: Proton Mail icon + rotating unread subject.
+//! Unread rotator pill (IMAP or Microsoft 365): mail icon + rotating unread subject.
 
 use crate::i18n::{tr, trf};
 use std::sync::mpsc::{self, Receiver};
@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::config::{Config, MailCfg, SharedConfig};
+use crate::config::{Config, M365Cfg, MailCfg, SharedConfig};
 use crate::icons::IconCache;
 use crate::imap::Unread;
 use crate::widgets::calendar::{compact_width, two_lines_fixed};
@@ -15,7 +15,8 @@ use crate::widgets::{Update, Widget};
 pub struct MailWidget {
     refresh: crate::widgets::RefreshRequest,
     cfg: SharedConfig,
-    rx: Receiver<Update<Unread>>,
+    rx: Receiver<(Source, Update<Unread>)>,
+    source: Source,
     unread: Option<Unread>,
     notice: Option<String>,
     index: usize,
@@ -24,15 +25,53 @@ pub struct MailWidget {
     shown: bool,
 }
 
-fn pick(c: &Config) -> (MailCfg, u64, bool) {
+#[derive(PartialEq)]
+enum Source {
+    Microsoft365(M365Cfg),
+    Server(String, u16, String, String),
+}
+
+fn source(cfg: &MailCfg, m365: &M365Cfg) -> Source {
+    if crate::m365::is_m365(&cfg.provider) {
+        Source::Microsoft365(m365.clone())
+    } else {
+        Source::Server(
+            cfg.host.clone(),
+            cfg.port,
+            cfg.security.clone(),
+            cfg.username.clone(),
+        )
+    }
+}
+
+fn current_source(cfg: &SharedConfig) -> Source {
+    let cfg = cfg.lock().unwrap();
+    source(&cfg.mail, &cfg.m365)
+}
+
+fn pick(c: &Config) -> ((MailCfg, M365Cfg), u64, bool) {
     // rotate_secs only affects drawing; changing it must not trigger a fetch.
     let mut settings = c.mail.clone();
     settings.rotate_secs = 0;
-    (settings, c.mail.refresh_secs, !c.mail.username.is_empty())
+    let configured = if crate::m365::is_m365(&c.mail.provider) {
+        c.m365.signed_in()
+    } else {
+        !c.mail.username.is_empty()
+    };
+    ((settings, c.m365.clone()), c.mail.refresh_secs, configured)
 }
 
-fn fetch(cfg: &MailCfg) -> Result<(Unread, String), String> {
-    let unread = crate::imap::fetch(cfg)?;
+/// Unread mail from whichever source Mail is set to: IMAP or Microsoft 365.
+pub fn fetch_unread(mail: &MailCfg, m365: &M365Cfg) -> Result<Unread, String> {
+    if crate::m365::is_m365(&mail.provider) {
+        crate::m365::unread(m365)
+    } else {
+        crate::imap::fetch(mail)
+    }
+}
+
+fn fetch((cfg, m365): &(MailCfg, M365Cfg)) -> Result<(Unread, String), String> {
+    let unread = fetch_unread(cfg, m365)?;
     let summary = format!("{} unread", unread.count);
     Ok((unread, summary))
 }
@@ -40,9 +79,16 @@ fn fetch(cfg: &MailCfg) -> Result<(Unread, String), String> {
 impl MailWidget {
     pub fn new(cfg: SharedConfig) -> Self {
         let (tx, rx) = mpsc::channel();
-        let refresh = crate::widgets::poll("mail", cfg.clone(), tx, pick, fetch);
+        let refresh = crate::widgets::poll_with(
+            "mail",
+            cfg.clone(),
+            move |(cfg, m365), update| tx.send((source(cfg, m365), update)).is_ok(),
+            pick,
+            fetch,
+        );
         Self {
             refresh,
+            source: current_source(&cfg),
             cfg,
             rx,
             unread: None,
@@ -88,7 +134,16 @@ impl Widget for MailWidget {
         .collect()
     }
     fn tick(&mut self) {
-        while let Ok(update) = self.rx.try_recv() {
+        let source = current_source(&self.cfg);
+        if source != self.source {
+            self.source = source;
+            self.unread = None;
+            self.notice = Some(tr("Loading…").into());
+        }
+        while let Ok((source, update)) = self.rx.try_recv() {
+            if source != self.source {
+                continue;
+            }
             match update {
                 Update::Data(unread) => {
                     // Keep the place in the rotation unless the list changed.
@@ -102,7 +157,12 @@ impl Widget for MailWidget {
                 Update::Failed(reason) => self.notice = Some(reason),
                 Update::Unconfigured => {
                     self.unread = None;
-                    self.notice = Some(tr("Set mail login in widgets.json").into());
+                    let m365 = crate::m365::is_m365(&self.cfg.lock().unwrap().mail.provider);
+                    self.notice = Some(if m365 {
+                        tr("Sign in to Microsoft 365 in the dashboard").into()
+                    } else {
+                        tr("Set mail login in widgets.json").into()
+                    });
                 }
             }
         }
@@ -145,6 +205,7 @@ impl MailWidget {
     pub fn sample(cfg: SharedConfig) -> Self {
         Self {
             refresh: Default::default(),
+            source: current_source(&cfg),
             cfg,
             rx: mpsc::channel().1,
             unread: Some(Unread {
@@ -156,5 +217,48 @@ impl MailWidget {
             last_rotate: Instant::now(),
             shown: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_change_discards_old_mail_updates() {
+        let cfg = SharedConfig::default();
+        {
+            let mut cfg = cfg.lock().unwrap();
+            cfg.mail.provider = "m365".into();
+            cfg.m365.account = "first".into();
+        }
+        let mut widget = MailWidget::sample(cfg.clone());
+        let (tx, rx) = mpsc::channel();
+        widget.rx = rx;
+        let data: Unread = Unread {
+            count: 1,
+            subjects: vec!["old subject".into()],
+        };
+        tx.send((current_source(&cfg), Update::Data(data.clone())))
+            .ok()
+            .unwrap();
+        widget.tick();
+        assert!(widget.unread.is_some());
+        tx.send((current_source(&cfg), Update::Failed("offline".into())))
+            .ok()
+            .unwrap();
+        widget.tick();
+        assert!(widget.unread.is_some());
+
+        tx.send((current_source(&cfg), Update::Data(data)))
+            .ok()
+            .unwrap();
+        cfg.lock().unwrap().m365.account = "second".into();
+        tx.send((current_source(&cfg), Update::Failed("offline".into())))
+            .ok()
+            .unwrap();
+        widget.tick();
+        assert!(widget.unread.is_none());
+        assert_eq!(widget.notice.as_deref(), Some("offline"));
     }
 }

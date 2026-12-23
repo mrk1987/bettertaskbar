@@ -39,9 +39,40 @@ impl Default for WeatherCfg {
     }
 }
 
+/// Microsoft 365 sign-in, shared by Mail and Calendar. The refresh token is
+/// not here: it is kept DPAPI-encrypted next to this file (see `m365.rs`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct M365Cfg {
+    /// The Entra ID app registration's application (client) id.
+    pub client_id: String,
+    /// `organizations`, or the tenant's domain or id.
+    pub tenant: String,
+    /// Who signed in, for display. Empty: not signed in.
+    pub account: String,
+}
+
+impl Default for M365Cfg {
+    fn default() -> Self {
+        Self {
+            client_id: String::new(),
+            tenant: "organizations".into(),
+            account: String::new(),
+        }
+    }
+}
+
+impl M365Cfg {
+    pub fn signed_in(&self) -> bool {
+        !self.account.is_empty() && !self.client_id.trim().is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CalendarCfg {
+    /// "caldav" or "m365"
+    pub provider: String,
     pub host: String,
     pub port: u16,
     pub tls: bool,
@@ -55,6 +86,7 @@ pub struct CalendarCfg {
 impl Default for CalendarCfg {
     fn default() -> Self {
         Self {
+            provider: "caldav".into(),
             host: "127.0.0.1".into(),
             port: 8081,
             tls: false,
@@ -69,6 +101,8 @@ impl Default for CalendarCfg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MailCfg {
+    /// "imap" or "m365"
+    pub provider: String,
     pub host: String,
     pub port: u16,
     /// "starttls" | "tls" | "plain"
@@ -82,6 +116,7 @@ pub struct MailCfg {
 impl Default for MailCfg {
     fn default() -> Self {
         Self {
+            provider: "imap".into(),
             host: "127.0.0.1".into(),
             port: 1143,
             security: "starttls".into(),
@@ -300,6 +335,7 @@ pub struct Config {
     pub weather: WeatherCfg,
     pub calendar: CalendarCfg,
     pub mail: MailCfg,
+    pub m365: M365Cfg,
     pub weather_widget: WidgetState,
     pub calendar_widget: WidgetState,
     pub mail_widget: WidgetState,
@@ -334,6 +370,7 @@ impl Default for Config {
             weather: WeatherCfg::default(),
             calendar: CalendarCfg::default(),
             mail: MailCfg::default(),
+            m365: M365Cfg::default(),
             weather_widget: WidgetState::default(),
             calendar_widget: WidgetState::default(),
             mail_widget: WidgetState::default(),
