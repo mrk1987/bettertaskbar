@@ -15,13 +15,38 @@ use crate::widgets::{Update, Widget};
 pub struct MailWidget {
     refresh: crate::widgets::RefreshRequest,
     cfg: SharedConfig,
-    rx: Receiver<Update<Unread>>,
+    rx: Receiver<(Source, Update<Unread>)>,
+    source: Source,
     unread: Option<Unread>,
     notice: Option<String>,
     index: usize,
     last_rotate: Instant,
     /// The subject on screen has been shown in full once.
     shown: bool,
+}
+
+#[derive(PartialEq)]
+enum Source {
+    Microsoft365(M365Cfg),
+    Server(String, u16, String, String),
+}
+
+fn source(cfg: &MailCfg, m365: &M365Cfg) -> Source {
+    if crate::m365::is_m365(&cfg.provider) {
+        Source::Microsoft365(m365.clone())
+    } else {
+        Source::Server(
+            cfg.host.clone(),
+            cfg.port,
+            cfg.security.clone(),
+            cfg.username.clone(),
+        )
+    }
+}
+
+fn current_source(cfg: &SharedConfig) -> Source {
+    let cfg = cfg.lock().unwrap();
+    source(&cfg.mail, &cfg.m365)
 }
 
 fn pick(c: &Config) -> ((MailCfg, M365Cfg), u64, bool) {
@@ -54,9 +79,16 @@ fn fetch((cfg, m365): &(MailCfg, M365Cfg)) -> Result<(Unread, String), String> {
 impl MailWidget {
     pub fn new(cfg: SharedConfig) -> Self {
         let (tx, rx) = mpsc::channel();
-        let refresh = crate::widgets::poll("mail", cfg.clone(), tx, pick, fetch);
+        let refresh = crate::widgets::poll_with(
+            "mail",
+            cfg.clone(),
+            move |(cfg, m365), update| tx.send((source(cfg, m365), update)).is_ok(),
+            pick,
+            fetch,
+        );
         Self {
             refresh,
+            source: current_source(&cfg),
             cfg,
             rx,
             unread: None,
@@ -102,7 +134,16 @@ impl Widget for MailWidget {
         .collect()
     }
     fn tick(&mut self) {
-        while let Ok(update) = self.rx.try_recv() {
+        let source = current_source(&self.cfg);
+        if source != self.source {
+            self.source = source;
+            self.unread = None;
+            self.notice = Some(tr("Loading…").into());
+        }
+        while let Ok((source, update)) = self.rx.try_recv() {
+            if source != self.source {
+                continue;
+            }
             match update {
                 Update::Data(unread) => {
                     // Keep the place in the rotation unless the list changed.
@@ -164,6 +205,7 @@ impl MailWidget {
     pub fn sample(cfg: SharedConfig) -> Self {
         Self {
             refresh: Default::default(),
+            source: current_source(&cfg),
             cfg,
             rx: mpsc::channel().1,
             unread: Some(Unread {
@@ -175,5 +217,48 @@ impl MailWidget {
             last_rotate: Instant::now(),
             shown: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_change_discards_old_mail_updates() {
+        let cfg = SharedConfig::default();
+        {
+            let mut cfg = cfg.lock().unwrap();
+            cfg.mail.provider = "m365".into();
+            cfg.m365.account = "first".into();
+        }
+        let mut widget = MailWidget::sample(cfg.clone());
+        let (tx, rx) = mpsc::channel();
+        widget.rx = rx;
+        let data: Unread = Unread {
+            count: 1,
+            subjects: vec!["old subject".into()],
+        };
+        tx.send((current_source(&cfg), Update::Data(data.clone())))
+            .ok()
+            .unwrap();
+        widget.tick();
+        assert!(widget.unread.is_some());
+        tx.send((current_source(&cfg), Update::Failed("offline".into())))
+            .ok()
+            .unwrap();
+        widget.tick();
+        assert!(widget.unread.is_some());
+
+        tx.send((current_source(&cfg), Update::Data(data)))
+            .ok()
+            .unwrap();
+        cfg.lock().unwrap().m365.account = "second".into();
+        tx.send((current_source(&cfg), Update::Failed("offline".into())))
+            .ok()
+            .unwrap();
+        widget.tick();
+        assert!(widget.unread.is_none());
+        assert_eq!(widget.notice.as_deref(), Some("offline"));
     }
 }

@@ -327,7 +327,7 @@ impl Dashboard {
             || self.studio.dirty()
     }
     fn save(&mut self, all: bool) -> bool {
-        let draft = settings_for_save(&self.base, &self.draft, self.page, all);
+        let mut draft = settings_for_save(&self.base, &self.draft, self.page, all);
         if let Err(error) = validate(&draft) {
             self.notice = Some((false, error));
             return false;
@@ -348,23 +348,23 @@ impl Dashboard {
             validate(latest)
         }) {
             Ok(()) => {
-                if identity_changed && !base.m365.account.trim().is_empty() {
-                    match crate::m365::sign_out() {
-                        Ok(()) => {
-                            let _ = config::try_update(&self.cfg, |c| c.m365.account.clear());
-                            self.base.m365.account.clear();
+                let sign_out_error = if identity_changed {
+                    crate::m365::sign_out()
+                        .and_then(|()| config::try_update(&self.cfg, |c| c.m365.account.clear()))
+                        .map(|()| {
+                            draft.m365.account.clear();
                             self.draft.m365.account.clear();
-                        }
-                        Err(error) => {
-                            self.notice = Some((false, error));
-                            return true;
-                        }
-                    }
-                }
+                        })
+                        .err()
+                } else {
+                    None
+                };
                 self.base.weather = draft.weather.clone();
                 self.base.calendar = draft.calendar.clone();
                 self.base.mail = draft.mail.clone();
-                self.base.m365 = draft.m365.clone();
+                if sign_out_error.is_none() {
+                    self.base.m365 = draft.m365.clone();
+                }
                 self.base.departures = draft.departures.clone();
                 self.base.departure_slots = draft.departure_slots.clone();
                 self.base.news = draft.news.clone();
@@ -375,11 +375,15 @@ impl Dashboard {
                     kind.state_mut(&mut self.base).double_click =
                         kind.state(&draft).double_click.clone();
                 }
-                self.notice = Some((
-                    true,
-                    tr("Settings saved. Widgets pick up changes automatically.").into(),
-                ));
-                true
+                let saved = sign_out_error.is_none();
+                self.notice = Some(match sign_out_error {
+                    Some(error) => (false, error),
+                    None => (
+                        true,
+                        tr("Settings saved. Widgets pick up changes automatically.").into(),
+                    ),
+                });
+                saved
             }
             Err(error) => {
                 self.notice = Some((false, error));
@@ -1238,15 +1242,13 @@ impl Dashboard {
     }
 
     fn m365_sign_out(&mut self) {
-        let removed = crate::m365::sign_out();
-        let saved = config::try_update(&self.cfg, |c| c.m365.account.clear());
-        // Keep the local account until both halves landed: clearing it
-        // early would hide a token that is still on disk.
-        if removed.is_ok() && saved.is_ok() {
+        let result = crate::m365::sign_out()
+            .and_then(|()| config::try_update(&self.cfg, |c| c.m365.account.clear()));
+        if result.is_ok() {
             self.base.m365.account.clear();
             self.draft.m365.account.clear();
         }
-        self.notice = Some(match removed.and(saved) {
+        self.notice = Some(match result {
             Ok(()) => (true, tr("Signed out of Microsoft 365.").into()),
             Err(e) => (false, e),
         });

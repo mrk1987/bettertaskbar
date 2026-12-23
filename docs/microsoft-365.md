@@ -42,7 +42,8 @@ proves itself with PKCE.
    `organizations`, or enter the tenant's domain (`contoso.no`) or ID.
 4. Choose **Sign in with browser**. Your browser opens Microsoft's sign-in
    page; after you sign in it sends you back to `http://localhost:<port>`,
-   where the dashboard is waiting, and the tab says you can close it.
+   where the dashboard is waiting. The tab confirms the browser step is
+   complete and directs you back to the dashboard to see the result.
 
 The sign-in and the source are saved at once. Mail and Calendar share the same
 sign-in: set the other page's **Source** to Microsoft 365 and save, without

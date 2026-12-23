@@ -240,8 +240,9 @@ fn keep_sign_in(cfg: &M365Cfg, reply: TokenReply, cancel: &AtomicBool) -> Result
         account: account.clone(),
         ..cfg.clone()
     };
+    let mut cache = ACCESS.lock().unwrap();
     store::save(&Stored::new(&signed_in, refresh))?;
-    remember(&signed_in, access, reply.expires_in);
+    *cache = Some(cached_access(&signed_in, access, reply.expires_in));
     Ok(account)
 }
 
@@ -352,11 +353,21 @@ pub fn finish_browser_sign_in(s: BrowserSignIn, cancel: &AtomicBool) -> Result<S
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 enum Redirect {
     Code(String),
     Failed(String),
     Other,
+}
+
+impl std::fmt::Debug for Redirect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Code(_) => "Code([redacted])",
+            Self::Failed(_) => "Failed([redacted])",
+            Self::Other => "Other",
+        })
+    }
 }
 
 /// Read one HTTP request from the browser, answer it with a short page, and
@@ -386,7 +397,7 @@ fn answer_redirect(mut stream: std::net::TcpStream, state: &str) -> Redirect {
         Redirect::Code(_) => (
             "200 OK",
             crate::i18n::tr(
-                "Signed in to Microsoft 365. You can close this tab and return to BetterTaskbar.",
+                "The browser step is complete. Return to the BetterTaskbar dashboard to see the result.",
             ),
         ),
         Redirect::Failed(_) => (
@@ -477,8 +488,10 @@ fn pkce_challenge(verifier: &str) -> Result<String, String> {
 
 /// Forget the stored refresh token and this process's access token.
 pub fn sign_out() -> Result<(), String> {
-    *ACCESS.lock().unwrap() = None;
-    store::delete()
+    let mut access = ACCESS.lock().unwrap();
+    store::delete()?;
+    *access = None;
+    Ok(())
 }
 
 /// The account name from an ID token. Only for display: the token comes
@@ -550,12 +563,12 @@ fn key(cfg: &M365Cfg) -> Key {
     )
 }
 
-fn remember(cfg: &M365Cfg, token: String, expires_in: Option<u64>) {
-    *ACCESS.lock().unwrap() = Some(Cached {
+fn cached_access(cfg: &M365Cfg, token: String, expires_in: Option<u64>) -> Cached {
+    Cached {
         key: key(cfg),
         token,
         until: Instant::now() + Duration::from_secs(expires_in.unwrap_or(3600)),
-    });
+    }
 }
 
 fn forget(cfg: &M365Cfg) {
@@ -601,15 +614,13 @@ fn access_token(cfg: &M365Cfg) -> Result<String, String> {
         let (status, reply) = redeem_refresh(cfg, &stored)?;
         match reply.access_token {
             Some(access) if status == 200 => {
-                // Entra hands out a new refresh token each time; keep the newest.
-                if let Some(refresh) = reply.refresh_token {
-                    if refresh != stored.refresh_token {
-                        if let Err(e) = store::replace(&stored, &Stored::new(cfg, refresh)) {
-                            crate::log::line("m365", &e);
-                        }
-                    }
+                let mut cache = ACCESS.lock().unwrap();
+                match store::replace(cfg, &stored, reply.refresh_token.as_deref()) {
+                    Ok(false) => return Err(NOT_SIGNED_IN.into()),
+                    Ok(true) => {}
+                    Err(e) => crate::log::line("m365", &e),
                 }
-                remember(cfg, access.clone(), reply.expires_in);
+                *cache = Some(cached_access(cfg, access.clone(), reply.expires_in));
                 return Ok(access);
             }
             _ if reply.error.as_deref() == Some("invalid_grant") => {
@@ -660,6 +671,9 @@ fn post_form(url: &str, form: &[(&str, &str)]) -> Result<(u16, String), String> 
         .send_form(form.iter().copied())
         .map_err(|e| format!("cannot reach Microsoft sign-in: {e}"))?;
     let status = response.status().as_u16();
+    if (300..400).contains(&status) {
+        return Err(format!("Microsoft sign-in: HTTP {status}"));
+    }
     let body = response
         .body_mut()
         .with_config()
@@ -686,6 +700,9 @@ fn graph(cfg: &M365Cfg, what: &str, url: &str, prefer: Option<&str>) -> Result<V
             .call()
             .map_err(|e| format!("{what}: cannot reach Microsoft Graph: {e}"))?;
         let status = response.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(format!("{what}: HTTP {status}"));
+        }
         let body = response
             .body_mut()
             .with_config()
@@ -762,7 +779,7 @@ pub fn unread(cfg: &M365Cfg) -> Result<Unread, String> {
         &graph_url("me/mailFolders/inbox", &[("$select", "unreadItemCount")]),
         None,
     )?;
-    let count = folder["unreadItemCount"].as_u64().unwrap_or(0) as usize;
+    let count = unread_count(&folder)?;
     if count == 0 {
         return Ok(Unread {
             count: 0,
@@ -787,15 +804,26 @@ pub fn unread(cfg: &M365Cfg) -> Result<Unread, String> {
         ),
         None,
     )?;
-    Ok(parse_unread(count, &messages))
+    parse_unread(count, &messages)
 }
 
-fn parse_unread(count: usize, messages: &Value) -> Unread {
-    let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let subjects: Vec<String> = messages["value"]
+fn unread_count(folder: &Value) -> Result<usize, String> {
+    folder["unreadItemCount"]
+        .as_u64()
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or_else(|| "inbox: missing or invalid unreadItemCount".into())
+}
+
+fn items<'a>(reply: &'a Value, what: &str) -> Result<&'a [Value], String> {
+    reply["value"]
         .as_array()
         .map(Vec::as_slice)
-        .unwrap_or_default()
+        .ok_or_else(|| format!("{what}: missing or invalid value array"))
+}
+
+fn parse_unread(count: usize, messages: &Value) -> Result<Unread, String> {
+    let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let subjects: Vec<String> = items(messages, "unread mail")?
         .iter()
         .take(MAX_SUBJECTS)
         .map(|m| {
@@ -808,10 +836,10 @@ fn parse_unread(count: usize, messages: &Value) -> Unread {
                 .unwrap_or_else(|| "(no subject)".into())
         })
         .collect();
-    Unread {
+    Ok(Unread {
         count: count.max(subjects.len()),
         subjects,
-    }
+    })
 }
 
 // ---------------------------------------------------------------- calendar
@@ -841,7 +869,7 @@ pub fn events(
     let mut all = Vec::new();
     for _ in 0..MAX_PAGES {
         let page = graph(cfg, "calendar", &url, Some("outlook.timezone=\"UTC\""))?;
-        let (mut events, next) = parse_events(&page);
+        let (mut events, next) = parse_events(&page)?;
         all.append(&mut events);
         // The token goes only to Graph itself.
         match next {
@@ -857,54 +885,67 @@ pub fn events(
     Ok(all)
 }
 
-fn parse_events(page: &Value) -> (Vec<Event>, Option<String>) {
-    let time = |v: &Value| -> Option<DateTime<Local>> {
-        let text = v["dateTime"].as_str()?;
-        let naive = NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f").ok()?;
-        // The `Prefer: outlook.timezone="UTC"` header asks for UTC, but do
-        // not trust it blindly: honour a named zone Graph actually sent.
-        match v["timeZone"].as_str() {
-            Some(tz) if tz != "UTC" => match tz.parse::<chrono_tz::Tz>() {
-                Ok(tz) => naive
-                    .and_local_timezone(tz)
-                    .single()
-                    .map(|d| d.with_timezone(&Local)),
-                Err(_) => Some(naive.and_utc().with_timezone(&Local)),
-            },
-            _ => Some(naive.and_utc().with_timezone(&Local)),
-        }
+fn parse_events(page: &Value) -> Result<(Vec<Event>, Option<String>), String> {
+    let time = |v: &Value| -> Result<Option<DateTime<Local>>, String> {
+        // Graph is asked for UTC, but may send a named zone.
+        let zone = v["timeZone"].as_str().unwrap_or("UTC");
+        let zone = if ["UTC", "Etc/UTC", "tzone://Microsoft/Utc"]
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(zone))
+        {
+            chrono_tz::UTC
+        } else {
+            zone.parse::<chrono_tz::Tz>()
+                .map_err(|_| format!("calendar: unknown time zone {zone}"))?
+        };
+        Ok(v["dateTime"]
+            .as_str()
+            .and_then(|text| NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f").ok())
+            .and_then(|naive| naive.and_local_timezone(zone).earliest())
+            .map(|date| date.with_timezone(&Local)))
     };
-    let events = page["value"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+    let mut events = Vec::new();
+    for e in items(page, "calendar")?
         .iter()
         .filter(|e| e["isAllDay"] != true && e["isCancelled"] != true)
-        .filter_map(|e| {
-            let summary = e["subject"].as_str().unwrap_or_default().trim();
-            Some(Event {
-                summary: if summary.is_empty() {
-                    "(busy)".into()
-                } else {
-                    summary.split_whitespace().collect::<Vec<_>>().join(" ")
-                },
-                start: time(&e["start"])?,
-                end: time(&e["end"])?,
-            })
-        })
-        .collect();
+    {
+        let (Some(start), Some(end)) = (time(&e["start"])?, time(&e["end"])?) else {
+            continue;
+        };
+        let summary = e["subject"].as_str().unwrap_or_default().trim();
+        events.push(Event {
+            summary: if summary.is_empty() {
+                "(busy)".into()
+            } else {
+                summary.split_whitespace().collect::<Vec<_>>().join(" ")
+            },
+            start,
+            end,
+        });
+    }
     let next = page["@odata.nextLink"].as_str().map(str::to_owned);
-    (events, next)
+    Ok((events, next))
 }
 
 // ---------------------------------------------------------------- storage
 
-#[derive(Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, PartialEq)]
 struct Stored {
     client_id: String,
     tenant: String,
     account: String,
     refresh_token: String,
+}
+
+impl std::fmt::Debug for Stored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stored")
+            .field("client_id", &self.client_id)
+            .field("tenant", &self.tenant)
+            .field("account", &self.account)
+            .field("refresh_token", &"[redacted]")
+            .finish()
+    }
 }
 
 impl Stored {
@@ -930,19 +971,48 @@ impl Stored {
 
 mod store {
     use super::Stored;
-    use std::path::PathBuf;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     fn path() -> PathBuf {
         crate::config::dir().join("m365-token.bin")
     }
 
     pub fn save(stored: &Stored) -> Result<(), String> {
+        let path = path();
+        let _lock = lock(&path)?;
+        save_unlocked(&path, stored)
+    }
+
+    fn lock(path: &Path) -> Result<std::fs::File, String> {
+        let lock_path = path.with_extension("lock");
+        if let Some(dir) = lock_path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create the sign-in folder: {e}"))?;
+        }
+        // Keep the file in place. Windows releases the exclusive handle on exit.
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&lock_path)
+            {
+                Ok(file) => return Ok(file),
+                Err(e) if e.raw_os_error() == Some(32) && Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => return Err(format!("cannot lock the Microsoft 365 sign-in: {e}")),
+            }
+        }
+    }
+
+    fn save_unlocked(path: &Path, stored: &Stored) -> Result<(), String> {
         let json = serde_json::to_vec(stored).map_err(|e| e.to_string())?;
         let sealed = super::dpapi::protect(&json)?;
-        let path = path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         // Write aside and rename, so a reader in another process never sees
         // half a file. Each save has its own temporary file, also between
         // threads of one process.
@@ -950,7 +1020,7 @@ mod store {
         let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let temp = path.with_extension(format!("tmp{}-{n}", std::process::id()));
         std::fs::write(&temp, sealed)
-            .and_then(|_| std::fs::rename(&temp, &path))
+            .and_then(|_| std::fs::rename(&temp, path))
             .map_err(|e| {
                 let _ = std::fs::remove_file(&temp);
                 format!("cannot save the Microsoft 365 sign-in: {e}")
@@ -960,15 +1030,39 @@ mod store {
     /// Save `new` only if the file still holds `old`: a refresh that
     /// finishes after a sign-out or a new sign-in must not bring the old
     /// account back.
-    pub fn replace(old: &Stored, new: &Stored) -> Result<(), String> {
-        match load()? {
-            Some(current) if current == *old => save(new),
-            _ => Ok(()),
+    pub fn replace(
+        cfg: &super::M365Cfg,
+        old: &Stored,
+        refresh: Option<&str>,
+    ) -> Result<bool, String> {
+        replace_at(&path(), cfg, old, refresh)
+    }
+
+    fn replace_at(
+        path: &Path,
+        cfg: &super::M365Cfg,
+        old: &Stored,
+        refresh: Option<&str>,
+    ) -> Result<bool, String> {
+        let _lock = lock(path)?;
+        let Some(current) = load_at(path)?.filter(|s| s.matches(cfg)) else {
+            return Ok(false);
+        };
+        // A rotation for the same account is fine, but keep the token already on disk.
+        if current == *old {
+            if let Some(refresh) = refresh.filter(|r| *r != old.refresh_token) {
+                save_unlocked(path, &Stored::new(cfg, refresh.into()))?;
+            }
         }
+        Ok(true)
     }
 
     pub fn load() -> Result<Option<Stored>, String> {
-        let sealed = match std::fs::read(path()) {
+        load_at(&path())
+    }
+
+    fn load_at(path: &Path) -> Result<Option<Stored>, String> {
+        let sealed = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("cannot read the Microsoft 365 sign-in: {e}")),
@@ -979,8 +1073,39 @@ mod store {
             .and_then(|json| serde_json::from_slice(&json).ok()))
     }
 
+    #[test]
+    fn replace_checks_the_current_sign_in() {
+        let dir =
+            std::env::temp_dir().join(format!("BetterTaskbar-m365-test-{}", std::process::id()));
+        let path = dir.join("token.bin");
+        let mut cfg = super::M365Cfg {
+            account: "first".into(),
+            ..Default::default()
+        };
+        let old = Stored::new(&cfg, "old".into());
+        let result = (|| {
+            assert!(!replace_at(&path, &cfg, &old, Some("new"))?);
+            save_unlocked(&path, &old)?;
+            assert!(replace_at(&path, &cfg, &old, Some("new"))?);
+            assert!(replace_at(&path, &cfg, &old, Some("stale"))?);
+            assert_eq!(load_at(&path)?, Some(Stored::new(&cfg, "new".into())));
+            let original = cfg.clone();
+            cfg.account = "second".into();
+            save_unlocked(&path, &Stored::new(&cfg, "other".into()))?;
+            assert!(!replace_at(&path, &original, &old, None)?);
+            assert_eq!(load_at(&path)?, Some(Stored::new(&cfg, "other".into())));
+            Ok::<_, String>(())
+        })();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(dir.join("token.lock")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        result.unwrap();
+    }
+
     pub fn delete() -> Result<(), String> {
-        match std::fs::remove_file(path()) {
+        let path = path();
+        let _lock = lock(&path)?;
+        match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("cannot remove the Microsoft 365 sign-in: {e}")),
@@ -1060,6 +1185,50 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn graph_requires_expected_reply_fields() {
+        for bad in [json!({}), json!({"value": {}})] {
+            assert!(parse_unread(1, &bad).is_err());
+            assert!(parse_events(&bad).is_err());
+        }
+        assert!(unread_count(&json!({})).is_err());
+        assert!(unread_count(&json!({"unreadItemCount": "0"})).is_err());
+        assert_eq!(unread_count(&json!({"unreadItemCount": 0})).unwrap(), 0);
+    }
+
+    #[test]
+    fn graph_time_zones_handle_aliases_and_autumn_overlap() {
+        let page = |zone: &str| {
+            json!({"value": [{
+                "start": {"dateTime": "2026-10-25T02:15:00", "timeZone": zone},
+                "end": {"dateTime": "2026-10-25T02:45:00", "timeZone": zone}
+            }]})
+        };
+        for alias in ["utc", "Etc/UTC", "tzone://Microsoft/Utc"] {
+            let (events, _) = parse_events(&page(alias)).unwrap();
+            assert_eq!(
+                events[0].start.with_timezone(&Utc).to_rfc3339(),
+                "2026-10-25T02:15:00+00:00"
+            );
+        }
+        let (events, _) = parse_events(&page("Europe/Oslo")).unwrap();
+        assert_eq!(
+            events[0].start.with_timezone(&Utc).to_rfc3339(),
+            "2026-10-25T00:15:00+00:00"
+        );
+        assert!(parse_events(&page("Unknown Zone"))
+            .err()
+            .unwrap()
+            .contains("Unknown Zone"));
+    }
+
+    #[test]
+    fn debug_hides_sign_in_secrets() {
+        let stored = Stored::new(&M365Cfg::default(), "secret-refresh".into());
+        assert!(!format!("{stored:?}").contains("secret-refresh"));
+        assert!(!format!("{:?}", Redirect::Code("secret-code".into())).contains("secret-code"));
+    }
+
+    #[test]
     fn client_ids_and_tenants() {
         assert!(valid_client_id("0b1e6f2a-4c3d-4e5f-8a9b-0c1d2e3f4a5b"));
         assert!(valid_client_id(" 0B1E6F2A-4C3D-4E5F-8A9B-0C1D2E3F4A5B "));
@@ -1120,15 +1289,15 @@ mod tests {
             {"subject": null, "from": {"emailAddress": {"name": "", "address": "a@x.no"}}},
             {}
         ]});
-        let unread = parse_unread(42, &messages);
+        let unread = parse_unread(42, &messages).unwrap();
         assert_eq!(unread.count, 42);
         assert_eq!(
             unread.subjects,
             ["Quarterly report", "Ola", "a@x.no", "(no subject)"]
         );
         // The count never says less than what is listed.
-        assert_eq!(parse_unread(1, &messages).count, 4);
-        assert_eq!(parse_unread(0, &json!({})).subjects.len(), 0);
+        assert_eq!(parse_unread(1, &messages).unwrap().count, 4);
+        assert!(parse_unread(0, &json!({})).is_err());
     }
 
     #[test]
@@ -1150,7 +1319,7 @@ mod tests {
             ],
             "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/calendarView?$skip=100"
         });
-        let (events, next) = parse_events(&page);
+        let (events, next) = parse_events(&page).unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].summary, "Standup");
         assert_eq!(
@@ -1169,7 +1338,7 @@ mod tests {
             "start": {"dateTime": "2026-01-15T09:00:00", "timeZone": "Europe/Oslo"},
             "end": {"dateTime": "2026-01-15T10:00:00", "timeZone": "Europe/Oslo"}
         }]});
-        let (events, _) = parse_events(&page);
+        let (events, _) = parse_events(&page).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(
             events[0].start.with_timezone(&Utc).to_rfc3339(),
@@ -1249,7 +1418,7 @@ mod tests {
             assert!(!stored.matches(&other), "{other:?}");
         }
         // A cached access token follows the same key.
-        remember(&cfg, "t".into(), Some(3600));
+        *ACCESS.lock().unwrap() = Some(cached_access(&cfg, "t".into(), Some(3600)));
         assert_ne!(
             ACCESS.lock().unwrap().as_ref().unwrap().key,
             key(&M365Cfg {

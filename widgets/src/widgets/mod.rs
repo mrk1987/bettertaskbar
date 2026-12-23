@@ -81,6 +81,26 @@ where
     C: Clone + PartialEq + Send + 'static,
     T: Send + 'static,
 {
+    poll_with(
+        tag,
+        cfg,
+        move |_, update| tx.send(update).is_ok(),
+        pick,
+        fetch,
+    )
+}
+
+pub fn poll_with<C, T>(
+    tag: &'static str,
+    cfg: SharedConfig,
+    send: impl Fn(&C, Update<T>) -> bool + Send + 'static,
+    pick: impl Fn(&Config) -> (C, u64, bool) + Send + 'static,
+    fetch: fn(&C) -> Result<(T, String), String>,
+) -> RefreshRequest
+where
+    C: Clone + PartialEq + Send + 'static,
+    T: Send + 'static,
+{
     let refresh = RefreshRequest::default();
     let requested = refresh.clone();
     std::thread::spawn(move || {
@@ -103,7 +123,7 @@ where
                 crate::log::line(tag, &summary);
                 last_logged = summary;
             }
-            if tx.send(update).is_err() {
+            if !send(&settings, update) {
                 return;
             }
             let started = Instant::now();

@@ -13,11 +13,37 @@ use crate::widgets::{Update, Widget};
 pub struct CalendarWidget {
     refresh: crate::widgets::RefreshRequest,
     cfg: SharedConfig,
-    rx: Receiver<Update<Lines>>,
+    rx: Receiver<(Source, Update<Lines>)>,
+    source: Source,
     lines: Option<Lines>,
     /// Shown on the second line instead of "Next" while the server is failing
     /// or the widget is not set up.
     notice: Option<String>,
+}
+
+#[derive(PartialEq)]
+enum Source {
+    Microsoft365(M365Cfg),
+    Server(String, u16, bool, String, String),
+}
+
+fn source(cfg: &CalendarCfg, m365: &M365Cfg) -> Source {
+    if crate::m365::is_m365(&cfg.provider) {
+        Source::Microsoft365(m365.clone())
+    } else {
+        Source::Server(
+            cfg.host.clone(),
+            cfg.port,
+            cfg.tls,
+            cfg.username.clone(),
+            cfg.path.clone(),
+        )
+    }
+}
+
+fn current_source(cfg: &SharedConfig) -> Source {
+    let cfg = cfg.lock().unwrap();
+    source(&cfg.calendar, &cfg.m365)
 }
 
 fn pick(c: &Config) -> ((CalendarCfg, M365Cfg), u64, bool) {
@@ -51,9 +77,16 @@ fn fetch((cfg, m365): &(CalendarCfg, M365Cfg)) -> Result<(Lines, String), String
 impl CalendarWidget {
     pub fn new(cfg: SharedConfig) -> Self {
         let (tx, rx) = mpsc::channel();
-        let refresh = crate::widgets::poll("calendar", cfg.clone(), tx, pick, fetch);
+        let refresh = crate::widgets::poll_with(
+            "calendar",
+            cfg.clone(),
+            move |(cfg, m365), update| tx.send((source(cfg, m365), update)).is_ok(),
+            pick,
+            fetch,
+        );
         Self {
             refresh,
+            source: current_source(&cfg),
             cfg,
             rx,
             lines: None,
@@ -150,7 +183,16 @@ impl Widget for CalendarWidget {
         .collect()
     }
     fn tick(&mut self) {
-        while let Ok(update) = self.rx.try_recv() {
+        let source = current_source(&self.cfg);
+        if source != self.source {
+            self.source = source;
+            self.lines = None;
+            self.notice = Some(tr("Loading…").into());
+        }
+        while let Ok((source, update)) = self.rx.try_recv() {
+            if source != self.source {
+                continue;
+            }
             match update {
                 Update::Data(lines) => {
                     self.lines = Some(lines);
@@ -200,6 +242,7 @@ impl CalendarWidget {
     pub fn sample(cfg: SharedConfig) -> Self {
         Self {
             refresh: Default::default(),
+            source: current_source(&cfg),
             cfg,
             rx: mpsc::channel().1,
             lines: Some(Lines {
@@ -208,5 +251,48 @@ impl CalendarWidget {
             }),
             notice: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_change_discards_old_calendar_updates() {
+        let cfg = SharedConfig::default();
+        {
+            let mut cfg = cfg.lock().unwrap();
+            cfg.calendar.provider = "m365".into();
+            cfg.m365.account = "first".into();
+        }
+        let mut widget = CalendarWidget::sample(cfg.clone());
+        let (tx, rx) = mpsc::channel();
+        widget.rx = rx;
+        let data: Lines = Lines {
+            now: Some("old event".into()),
+            next: None,
+        };
+        tx.send((current_source(&cfg), Update::Data(data.clone())))
+            .ok()
+            .unwrap();
+        widget.tick();
+        assert!(widget.lines.is_some());
+        tx.send((current_source(&cfg), Update::Failed("offline".into())))
+            .ok()
+            .unwrap();
+        widget.tick();
+        assert!(widget.lines.is_some());
+
+        tx.send((current_source(&cfg), Update::Data(data)))
+            .ok()
+            .unwrap();
+        cfg.lock().unwrap().m365.account = "second".into();
+        tx.send((current_source(&cfg), Update::Failed("offline".into())))
+            .ok()
+            .unwrap();
+        widget.tick();
+        assert!(widget.lines.is_none());
+        assert_eq!(widget.notice.as_deref(), Some("offline"));
     }
 }

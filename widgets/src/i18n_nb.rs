@@ -355,7 +355,7 @@ pub static NB: &[(&str, &str)] = &[
     ("Sign in with browser", "Logg på med nettleser"),
     ("Sign out", "Logg av"),
     ("Signed in as {account}.", "Pålogget som {account}."),
-    ("Signed in to Microsoft 365. You can close this tab and return to BetterTaskbar.", "Du er pålogget Microsoft 365. Du kan lukke denne fanen og gå tilbake til BetterTaskbar."),
+    ("The browser step is complete. Return to the BetterTaskbar dashboard to see the result.", "Steget i nettleseren er fullført. Gå tilbake til kontrollpanelet i BetterTaskbar for å se resultatet."),
     ("Signed out of Microsoft 365.", "Logget av Microsoft 365."),
     ("Source", "Kilde"),
     ("Tenant", "Tenant"),
